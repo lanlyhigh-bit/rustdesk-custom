@@ -66,6 +66,7 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> BOOL;
     fn InputMonitoringAuthStatus(_: BOOL) -> BOOL;
     fn IsCanScreenRecording(_: BOOL) -> BOOL;
+    fn OpenMacPrivacySettings(anchor: *const std::os::raw::c_char);
     fn CanUseNewApiForScreenCaptureCheck() -> BOOL;
     fn MacCheckAdminAuthorization() -> BOOL;
     fn MacGetModeNum(display: u32, numModes: *mut u32) -> BOOL;
@@ -101,7 +102,13 @@ fn unsafe_is_process_trusted(prompt: bool) -> bool {
             value,
             kAXTrustedCheckOptionPrompt as _,
         );
-        AXIsProcessTrustedWithOptions(options as _) == YES
+        let trusted = AXIsProcessTrustedWithOptions(options as _) == YES;
+        // 覆盖安装（ad-hoc 签名变更）或旧 TCC 记录残留时，AXIsProcessTrustedWithOptions
+        // 不会再次弹窗而直接静默返回 NO；兜底打开「隐私与安全性 → 辅助功能」面板。
+        if prompt && !trusted {
+            OpenMacPrivacySettings(b"Privacy_Accessibility\0".as_ptr() as _);
+        }
+        trusted
     }
 }
 

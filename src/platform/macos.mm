@@ -25,6 +25,17 @@ extern "C" uint32_t majorVersion() {
     return version.majorVersion;
 }
 
+extern "C" void OpenMacPrivacySettings(const char* anchor) {
+    if (anchor == NULL) return;
+    NSString *urlString = [NSString stringWithFormat:@"x-apple.systempreferences:com.apple.preference.security?%s", anchor];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (url != nil) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        });
+    }
+}
+
 extern "C" bool IsCanScreenRecording(bool prompt) {
     #ifdef NO_InputMonitoringAuthStatus
     return false;
@@ -32,6 +43,11 @@ extern "C" bool IsCanScreenRecording(bool prompt) {
     bool res = CGPreflightScreenCaptureAccess();
     if (!res && prompt) {
         CGRequestScreenCaptureAccess();
+        // 旧版 TCC 记录残留或用户曾关闭弹窗时，CGRequestScreenCaptureAccess 会静默返回，
+        // 兜底直接打开「隐私与安全性 → 屏幕录制」，保证点击「配置」始终有效。
+        if (!CGPreflightScreenCaptureAccess()) {
+            OpenMacPrivacySettings("Privacy_ScreenCapture");
+        }
     }
     return res;
     #endif
@@ -53,8 +69,7 @@ extern "C" bool InputMonitoringAuthStatus(bool prompt) {
                 break;
             case kIOHIDAccessTypeDenied: {
                 if (prompt) {
-                    NSString *urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
-                    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:urlString]];
+                    OpenMacPrivacySettings("Privacy_ListenEvent");
                 }
                 break;
             }
@@ -62,6 +77,9 @@ extern "C" bool InputMonitoringAuthStatus(bool prompt) {
                 if (prompt) {
                     bool result = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
                     NSLog(@"IOHIDRequestAccess result = %d", result);
+                    if (!result && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
+                        OpenMacPrivacySettings("Privacy_ListenEvent");
+                    }
                 }
                 break;
             }
