@@ -57,6 +57,15 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Ensure unzip is available
+        # windows-2022 新镜像移除了 Git Bash 内的 unzip，导致 subosito/flutter-action v2.12.0 解压静默失败
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip -y --no-progress
+          fi
+          unzip -v | head -n 1
+
       - name: Install flutter
         id: flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
