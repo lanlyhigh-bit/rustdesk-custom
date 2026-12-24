@@ -124,6 +124,7 @@ class FfiModel with ChangeNotifier {
   Timer? _restartReconnectDelayTimer;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
+  DateTime? _mobileConnectRetryStartTime;
   bool _viewOnly = false;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
@@ -959,8 +960,30 @@ class FfiModel with ChangeNotifier {
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
+      if (!hasRetry) {
+        hasRetry = shouldAutoRetryOnMobileConnectFailure(type, title, text);
+      }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
+  }
+
+  /// Auto-retry check for transient mobile connection errors (e.g. Wi-Fi/5G switch).
+  bool shouldAutoRetryOnMobileConnectFailure(
+    dynamic type,
+    dynamic title,
+    dynamic text,
+  ) {
+    if ((isAndroid || isIOS) &&
+        type == 'error' &&
+        title == 'Connection Error' &&
+        text is String &&
+        text.startsWith('Failed to connect to ') &&
+        text.endsWith(': Please try later')) {
+      _mobileConnectRetryStartTime ??= DateTime.now();
+      return DateTime.now().difference(_mobileConnectRetryStartTime!) <
+          const Duration(seconds: 30);
+    }
+    return false;
   }
 
   void resetRestartReconnectState() {
@@ -1070,6 +1093,7 @@ class FfiModel with ChangeNotifier {
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;
+      _mobileConnectRetryStartTime = null;
     }
   }
 
@@ -1426,6 +1450,7 @@ class FfiModel with ChangeNotifier {
       if (displays.isNotEmpty) {
         _reconnects = 1;
         _offlineReconnectStartTime = null;
+        _mobileConnectRetryStartTime = null;
         resetRestartReconnectState();
         waitForFirstImage.value = true;
         isRefreshing = false;
@@ -4112,6 +4137,9 @@ class Display {
       other is Display &&
       other.runtimeType == runtimeType &&
       _innerEqual(other);
+
+  @override
+  int get hashCode => Object.hash(x, y, width, height, cursorEmbedded);
 
   bool _innerEqual(Display other) =>
       other.x == x &&

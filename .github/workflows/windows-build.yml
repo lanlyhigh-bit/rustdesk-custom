@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - fix/v6-p2p
     # 之前只监听本文件，导致改代码后不会自动出包。现补上源码路径，
     # 让 Rust 核心 / Flutter 层 / 子模块的改动也能触发 Windows 构建。
     paths:
@@ -13,7 +14,6 @@ on:
       - 'libs/**'
       - 'flutter/lib/**'
       - 'flutter/windows/**'
-      - 'flutter/macos/**'
       - 'flutter/pubspec.yaml'
       - 'Cargo.toml'
 

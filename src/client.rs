@@ -728,6 +728,8 @@ impl Client {
                     if direct_failures > 0 {
                         connect_timeout =
                             connect_timeout.clamp(MIN_AFTER_FAILURE, MAX_AFTER_FAILURE);
+                    } else {
+                        connect_timeout = connect_timeout.clamp(MIN, MAX_WITH_RELAY);
                     }
                 }
             }
@@ -766,6 +768,7 @@ impl Client {
             && connect_timeout > RELAY_HEAD_START_MS;
         let mut relay_task: Option<tokio::task::JoinHandle<ResultType<Stream>>> = None;
         let mut relay_won: Option<Stream> = None;
+        let mut racing_relay_err: Option<hbb_common::anyhow::Error> = None;
         let direct_res = if race_relay {
             match timeout(RELAY_HEAD_START_MS, &mut direct_fut).await {
                 Ok(res) => res,
@@ -808,10 +811,12 @@ impl Client {
                                 }
                                 Ok(Err(err)) => {
                                     log::warn!("racing relay failed: {err}");
+                                    racing_relay_err = Some(err);
                                     direct_fut.await
                                 }
                                 Err(err) => {
                                     log::warn!("racing relay task failed: {err}");
+                                    racing_relay_err = Some(anyhow!("relay task failed: {err}"));
                                     direct_fut.await
                                 }
                             }
@@ -843,18 +848,23 @@ impl Client {
                         Err(err) => Err(anyhow!("relay task failed: {err}")),
                     },
                     None => {
-                        let switch_code = interface.get_switch_code();
-                        Self::request_relay(
-                            peer_id,
-                            relay_server.to_owned(),
-                            rendezvous_server,
-                            !signed_id_pk.is_empty(),
-                            key,
-                            token,
-                            conn_type,
-                            &switch_code,
-                        )
-                        .await
+                        if let Some(err) = racing_relay_err.take() {
+                            // 竞速阶段的中继已经失败，不再重复请求同一中继。
+                            Err(err)
+                        } else {
+                            let switch_code = interface.get_switch_code();
+                            Self::request_relay(
+                                peer_id,
+                                relay_server.to_owned(),
+                                rendezvous_server,
+                                !signed_id_pk.is_empty(),
+                                key,
+                                token,
+                                conn_type,
+                                &switch_code,
+                            )
+                            .await
+                        }
                     }
                 };
                 if let Err(e) = conn {
@@ -4305,18 +4315,40 @@ pub mod peer_online {
         }
     }
 
-    async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
-        let tmp: Vec<&str> = rendezvous_server.split(":").collect();
-        if tmp.len() != 2 {
+    fn parse_online_server(rendezvous_server: &str) -> ResultType<String> {
+        let Some((host, port_str)) = rendezvous_server.rsplit_once(':') else {
+            bail!("Invalid server address: {}", rendezvous_server);
+        };
+        if host.is_empty() {
             bail!("Invalid server address: {}", rendezvous_server);
         }
-        let port: u16 = tmp[1].parse()?;
+        let port: u16 = port_str.parse()?;
         if port == 0 {
             bail!("Invalid server address: {}", rendezvous_server);
         }
-        let online_server = format!("{}:{}", tmp[0], port - 1);
+        Ok(format!("{}:{}", host, port - 1))
+    }
+
+    fn split_online_states(ids: &[String], states: &[u8]) -> (Vec<String>, Vec<String>) {
+        let mut onlines = Vec::new();
+        let mut offlines = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            // bytes index from left to right
+            let bit_value = 0x01 << (7 - i % 8);
+            let byte = states.get(i / 8).copied().unwrap_or(0);
+            if (byte & bit_value) == bit_value {
+                onlines.push(id.clone());
+            } else {
+                offlines.push(id.clone());
+            }
+        }
+        (onlines, offlines)
+    }
+
+    async fn create_online_stream() -> ResultType<Stream> {
+        let (rendezvous_server, _servers, _contained) =
+            crate::get_rendezvous_server(READ_TIMEOUT).await;
+        let online_server = parse_online_server(&rendezvous_server)?;
         connect_tcp(online_server, CONNECT_TIMEOUT).await
     }
 
@@ -4331,21 +4363,12 @@ pub mod peer_online {
             ..Default::default()
         });
 
-        let mut socket = match create_online_stream().await {
-            Ok(s) => s,
-            Err(e) => {
-                log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
-            }
-        };
+        let mut socket = create_online_stream().await?;
         // TODO: Use long connections to avoid socket creation
         // If we use a Arc<Mutex<Option<FramedStream>>> to hold and reuse the previous socket,
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
-        if let Err(e) = socket.send(&msg_out).await {
-            log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
-        }
+        socket.send(&msg_out).await?;
         // Retry for 2 times to get the online response
         for _ in 0..2 {
             if let Some(msg_in) =
@@ -4354,19 +4377,7 @@ pub mod peer_online {
             {
                 match msg_in.union {
                     Some(rendezvous_message::Union::OnlineResponse(online_response)) => {
-                        let states = online_response.states;
-                        let mut onlines = Vec::new();
-                        let mut offlines = Vec::new();
-                        for i in 0..ids.len() {
-                            // bytes index from left to right
-                            let bit_value = 0x01 << (7 - i % 8);
-                            if (states[i / 8] & bit_value) == bit_value {
-                                onlines.push(ids[i].clone());
-                            } else {
-                                offlines.push(ids[i].clone());
-                            }
-                        }
-                        return Ok((onlines, offlines));
+                        return Ok(split_online_states(ids, &online_response.states));
                     }
                     _ => {
                         // ignore
@@ -4384,6 +4395,34 @@ pub mod peer_online {
     #[cfg(test)]
     mod tests {
         use hbb_common::tokio;
+
+        #[test]
+        fn test_parse_online_server_ipv4_ipv6_and_domain() {
+            assert_eq!(
+                super::parse_online_server("127.0.0.1:21116").unwrap(),
+                "127.0.0.1:21115"
+            );
+            assert_eq!(
+                super::parse_online_server("[2001:db8::1]:21116").unwrap(),
+                "[2001:db8::1]:21115"
+            );
+            assert_eq!(
+                super::parse_online_server("rs.example.com:21116").unwrap(),
+                "rs.example.com:21115"
+            );
+            assert!(super::parse_online_server("rs.example.com").is_err());
+            assert!(super::parse_online_server("rs.example.com:0").is_err());
+            assert!(super::parse_online_server(":21116").is_err());
+        }
+
+        #[test]
+        fn test_split_online_states_truncated_bitmap_no_panic() {
+            let ids: Vec<String> = (1..=10).map(|i| i.to_string()).collect();
+            // 仅提供 1 个字节（8 位），后 2 个 id 应安全归为 offline 而非越界 panic
+            let (onlines, offlines) = super::split_online_states(&ids, &[0b1010_0001]);
+            assert_eq!(onlines, vec!["1", "3", "8"]);
+            assert_eq!(offlines, vec!["2", "4", "5", "6", "7", "9", "10"]);
+        }
 
         #[tokio::test]
         async fn test_query_onlines() {

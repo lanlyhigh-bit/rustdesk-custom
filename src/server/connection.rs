@@ -180,7 +180,13 @@ fn custom_drop_name_is_safe(name: &str) -> bool {
     {
         return false;
     }
-    !name.split(['/', '\\']).any(|part| part == "..")
+    let trimmed = name.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed
+        .split(['/', '\\'])
+        .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 fn custom_drop_is_safe(rest: &str, files: &[FileEntry]) -> bool {
@@ -7594,5 +7600,25 @@ mod test {
             scoped.terminal_persistent.enum_value(),
             Ok(BoolOption::NotSet)
         );
+    }
+
+    #[test]
+    fn custom_drop_path_rejects_dot_and_traversal() {
+        assert!(!custom_drop_name_is_safe("."));
+        assert!(!custom_drop_name_is_safe("./foo"));
+        assert!(!custom_drop_name_is_safe("foo/./bar"));
+        assert!(!custom_drop_name_is_safe("foo/../bar"));
+        assert!(!custom_drop_name_is_safe("/etc/passwd"));
+        assert!(!custom_drop_name_is_safe("foo//bar"));
+        assert!(!custom_drop_name_is_safe(""));
+        assert!(custom_drop_name_is_safe("report.pdf"));
+        assert!(custom_drop_name_is_safe("folder/sub/file.txt"));
+        assert!(custom_drop_name_is_safe("folder/"));
+        assert!(resolve_custom_drop_path("$DESKTOP$/.", &[])
+            .unwrap()
+            .is_err());
+        assert!(resolve_custom_drop_path("$DESKTOP$/report.pdf", &[])
+            .unwrap()
+            .is_ok());
     }
 }

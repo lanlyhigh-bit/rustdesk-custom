@@ -12,18 +12,25 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use hbb_common::{futures::future::join_all, log, tokio};
+use hbb_common::{
+    config::{use_ws, Config},
+    futures::stream::{FuturesUnordered, StreamExt},
+    log, tokio,
+};
 
 /// 单地址 TCP 探测上限。并发执行，不叠加。
 const PROBE_TIMEOUT_MS: u64 = 300;
+/// 非全局 IPv6 先连通时，给未完成的全局 IPv6 留的宽限窗口（Happy Eyeballs）。
+const IPV6_GRACE_MS: u64 = 80;
 
 /// 把 `host[:port]` 变成当前网络下可达的 `ip:port`。
 ///
 /// 返回值为字符串，直接喂给 `connect_tcp` / `new_udp_for` 等上游函数；
 /// 因为这些函数对 IP 字面量不再做 DNS 解析，等价于把选择权从系统解析顺序
 /// 收回到「谁先连得通」。
+/// 代理、WebSocket/TLS（需要保留域名做 SNI 与证书校验）以及 IP 字面量直接原样返回。
 pub async fn pick_reachable(target: &str) -> String {
-    if is_ip_literal(target) {
+    if should_skip_probe(target) {
         return target.to_owned();
     }
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
@@ -36,39 +43,8 @@ pub async fn pick_reachable(target: &str) -> String {
     if addrs.len() <= 1 {
         return target.to_owned();
     }
-    let probes = addrs.iter().enumerate().map(|(idx, addr)| {
-        let addr = *addr;
-        async move {
-            let ok = tokio::time::timeout(
-                Duration::from_millis(PROBE_TIMEOUT_MS),
-                tokio::net::TcpStream::connect(addr),
-            )
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false);
-            (idx, addr, ok)
-        }
-    });
-    // 定制（2026-10-28）：全局 IPv6 优先，其余按 DNS 顺序。
-    // 同一个域名常同时解析出内网 A（如 192.168.5.4，由旁路由 split DNS 给出）
-    // 和公网 AAAA。一旦 WireGuard 之类的隧道把内网网段也路由了，内网地址虽然
-    // "可达"，注册到 hbbs 时源地址却会被 SNAT 成路由器（实测 192.168.5.3），
-    // 对端拿这个地址打洞必然失败。上游 test_target 走系统选择（RFC 6724 优先
-    // IPv6），所以老版本不受影响；这里把同样的偏好显式加回来。
-    // 只偏好全局单播 v6（2000::/3）：ULA（fd00::/8）等内网 v6 和内网 A 一样会被隧道
-    // SNAT，不应排在前面。
-    let mut best: Option<(bool, usize, SocketAddr)> = None;
-    for (idx, addr, ok) in join_all(probes).await {
-        if !ok {
-            continue;
-        }
-        let key = (!crate::common::is_global_ipv6(&addr), idx);
-        if best.map(|(b, i, _)| key < (b, i)).unwrap_or(true) {
-            best = Some((key.0, key.1, addr));
-        }
-    }
-    match best {
-        Some((_, idx, addr)) => {
+    match probe_best_addr(&addrs).await {
+        Some((idx, addr)) => {
             log::info!(
                 "pick_reachable: {target} -> {addr} (candidate {} of {})",
                 idx + 1,
@@ -86,6 +62,83 @@ pub async fn pick_reachable(target: &str) -> String {
     }
 }
 
+/// 并发 TCP 探测候选地址并短路择优：
+/// - 全局单播 IPv6（2000::/3）优先，避免隧道/旁路由 split DNS 将内网 A/ULA 源地址 SNAT 导致打洞失败；
+/// - 一旦全局 IPv6 连通立即返回，无需等待其他不可达候选超时；
+/// - 若非全局 IPv6 先连通，仅在仍有未完成全局 IPv6 探测时额外等待至多 `IPV6_GRACE_MS`。
+async fn probe_best_addr(addrs: &[SocketAddr]) -> Option<(usize, SocketAddr)> {
+    let mut pending_global_v6 = addrs
+        .iter()
+        .filter(|addr| crate::common::is_global_ipv6(addr))
+        .count();
+
+    let mut probes: FuturesUnordered<_> = addrs
+        .iter()
+        .enumerate()
+        .map(|(idx, addr)| {
+            let addr = *addr;
+            let is_g6 = crate::common::is_global_ipv6(&addr);
+            async move {
+                let ok = tokio::time::timeout(
+                    Duration::from_millis(PROBE_TIMEOUT_MS),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                (idx, addr, is_g6, ok)
+            }
+        })
+        .collect();
+
+    let mut fallback: Option<(usize, SocketAddr)> = None;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, probes.next()).await {
+                Ok(item) => item,
+                Err(_) => return fallback,
+            }
+        } else {
+            probes.next().await
+        };
+
+        let Some((idx, addr, is_g6, ok)) = next_item else {
+            return fallback;
+        };
+
+        if is_g6 {
+            pending_global_v6 = pending_global_v6.saturating_sub(1);
+        }
+
+        if ok {
+            if is_g6 {
+                return Some((idx, addr));
+            }
+            if fallback.map(|(best_idx, _)| idx < best_idx).unwrap_or(true) {
+                fallback = Some((idx, addr));
+            }
+            if pending_global_v6 == 0 {
+                return fallback;
+            }
+            if grace_deadline.is_none() {
+                grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(IPV6_GRACE_MS));
+            }
+        } else if fallback.is_some() && pending_global_v6 == 0 {
+            return fallback;
+        }
+    }
+}
+
+fn should_skip_probe(target: &str) -> bool {
+    Config::is_proxy() || use_ws() || has_url_scheme(target) || is_ip_literal(target)
+}
+
+fn has_url_scheme(target: &str) -> bool {
+    target.contains("://")
+}
+
 fn is_ip_literal(target: &str) -> bool {
     if target.parse::<SocketAddr>().is_ok() {
         return true;
@@ -95,4 +148,39 @@ fn is_ip_literal(target: &str) -> bool {
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_probe_for_ip_literals_and_schemes() {
+        assert!(is_ip_literal("127.0.0.1:21116"));
+        assert!(is_ip_literal("[2001:db8::1]:21116"));
+        assert!(is_ip_literal("2001:db8::1"));
+        assert!(!is_ip_literal("example.com:21116"));
+        assert!(has_url_scheme("wss://example.com/ws"));
+        assert!(has_url_scheme("ws://example.com:21116"));
+        assert!(!has_url_scheme("example.com:21116"));
+    }
+
+    #[tokio::test]
+    async fn probe_short_circuits_without_waiting_full_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        // RFC 5737 TEST-NET-1: 不可达地址（通常会卡到超时或被拒绝）
+        let unreachable: SocketAddr = "192.0.2.1:9".parse().unwrap();
+
+        let start = tokio::time::Instant::now();
+        let picked = probe_best_addr(&[unreachable, reachable]).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(picked, Some((1, reachable)));
+        // 没有全局 IPv6 候选时，连通后应立即短路，远小于 PROBE_TIMEOUT_MS
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected short-circuit, got {elapsed:?}"
+        );
+    }
 }

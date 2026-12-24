@@ -1201,13 +1201,15 @@ class InputModel {
   // 原来先把位移攒满一格才发一次滚轮（Windows 一格 = 3 行），滚动一跳一跳、不跟手。
   // Windows / macOS 被控端改发像素级的 trackpad 滚动，这是被控端原生支持的路径（Windows 直接
   // 当作 WHEEL_DELTA 分量，macOS 按像素发滚动事件），滚动量与手指位移成正比。
-  // 整体速度与原来一致：原来 1 格 = 4 / scrollSpeed 个逻辑像素。
+  // 三指滚动速度与原来一致（1 格 = 4 / scrollSpeed 个逻辑像素）；双指滚动按
+  // [_kTwoFingerScrollScale] 降速以贴合单屏精细阅读手感。
   // Linux 被控端的 trackpad 也是按整格处理，保留原来的整格方式。
+  static const double _kTwoFingerScrollScale = 0.25;
   double _gestureScrollUnsent = 0;
 
   void resetGestureScroll() => _gestureScrollUnsent = 0;
 
-  void gestureScroll(double fingerDy) {
+  void gestureScroll(double fingerDy, {bool twoFinger = false}) {
     if (isViewOnly || isViewCamera) return;
     syncScrollOptionsIfNeeded();
     final platform = peerPlatform;
@@ -1223,7 +1225,8 @@ class InputModel {
       perPx = _scrollSpeed / 4; // 整格
       type = 'wheel';
     }
-    _gestureScrollUnsent += fingerDy * perPx;
+    final scaledDy = twoFinger ? fingerDy * _kTwoFingerScrollScale : fingerDy;
+    _gestureScrollUnsent += scaledDy * perPx;
     final int y = _gestureScrollUnsent.truncate();
     if (y == 0) return;
     _gestureScrollUnsent -= y.toDouble();

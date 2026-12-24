@@ -489,8 +489,10 @@ impl RendezvousMediator {
                         #[cfg(target_os = "android")]
                         notify_android_needs_deploy();
                     }
-                    _ => {
-                        log::error!("unknown RegisterPkResponse");
+                    other => {
+                        // 收到 TOO_FREQUENT / SERVER_ERROR 等非 OK 响应时停止补发，避免加剧限频。
+                        self.pk_retry = 0;
+                        log::error!("RegisterPkResponse error: {:?}", other);
                     }
                 }
                 if rpr.keep_alive > 0 {

@@ -526,8 +526,8 @@ class _RawTouchGestureDetectorRegionState
 
   /// Sends gesture scroll proportionally to finger travel (see
   /// [InputModel.gestureScroll]); speed follows [inputModel.scrollSpeed].
-  void _accumulateGestureScroll(double dy) {
-    inputModel.gestureScroll(dy);
+  void _accumulateGestureScroll(double dy, {bool twoFinger = false}) {
+    inputModel.gestureScroll(dy, twoFinger: twoFinger);
   }
 
   // Two-finger vertical scroll (mobile). Disabled when the peer is an Android
@@ -542,7 +542,7 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) return;
     if (canvasLocked) return;
     if (ffi.ffiModel.isPeerAndroid) return;
-    _accumulateGestureScroll(d.delta.dy);
+    _accumulateGestureScroll(d.delta.dy, twoFinger: true);
   }
 
   onTwoFingerScrollEnd(DragEndDetails d) async {}

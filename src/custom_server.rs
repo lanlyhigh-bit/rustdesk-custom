@@ -46,14 +46,27 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
-    let s = if s.to_lowercase().ends_with(".exe.exe") {
-        &s[0..s.len() - 8]
-    } else if s.to_lowercase().ends_with(".exe") {
-        &s[0..s.len() - 4]
+fn strip_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
+        Some(&s[..s.len() - suffix.len()])
     } else {
-        s
-    };
+        None
+    }
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
+    let s = strip_suffix_ignore_case(s, ".exe.exe")
+        .or_else(|| strip_suffix_ignore_case(s, ".exe"))
+        .unwrap_or(s);
     /*
      * The following code tokenizes the file name based on commas and
      * extracts relevant parts sequentially.
@@ -66,14 +79,8 @@ pub fn get_custom_server_from_string(s: &str) -> ResultType<CustomServer> {
      *
      * This allows using a ',' (comma) symbol as a final delimiter.
      */
-    // Search from the first h/H so non-ASCII bytes before it cannot skew the
-    // byte offset we slice the original (case-preserved) string with.
-    if s.to_lowercase().contains("host=") {
-        let from = s.find(|c: char| c.eq_ignore_ascii_case(&'h')).unwrap_or(0);
-        let stripped = match s[from..].to_lowercase().find("host=") {
-            Some(rel) => &s[from + rel..],
-            None => &s[from..],
-        };
+    if let Some(pos) = find_ignore_ascii_case(s, "host=") {
+        let stripped = &s[pos..];
         let strs: Vec<&str> = stripped.split(",").collect();
         let mut host = String::default();
         let mut key = String::default();
@@ -191,6 +198,19 @@ mod test {
                 key: "Zm9vYmFyLiwyCg==".to_owned(),
                 api: "".to_owned(),
                 relay: "server.example.net".to_owned(),
+            }
+        );
+        // 含大小写变长非 ASCII 字符（İ: 2 字节 -> 小写 3 字节）出现在首个 h/H 与 host= 之间时不应错位或 panic
+        assert_eq!(
+            get_custom_server_from_string(
+                "C:\\Users\\h\\İ\\rustdesk-Host=server.example.net,key=abc.EXE"
+            )
+            .unwrap(),
+            CustomServer {
+                host: "server.example.net".to_owned(),
+                key: "abc".to_owned(),
+                api: "".to_owned(),
+                relay: "".to_owned(),
             }
         );
         let lic = CustomServer {
