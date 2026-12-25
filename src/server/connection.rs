@@ -1692,7 +1692,7 @@ impl Connection {
                             // handler (a proxy interposing a 2xx maintenance
                             // page, a malformed error) and must not be mistaken
                             // for storage, so it is retried rather than dropped.
-                            if text.trim().is_empty() {
+                            if Self::is_audit_ok_body(&text) {
                                 return Ok(text);
                             }
                             let server_err = serde_json::from_str::<Value>(&text)
@@ -1748,6 +1748,23 @@ impl Connection {
                 bail!("{}", err);
             }
         }
+    }
+
+    /// 判断 2xx 审计接口响应体是否表示成功：
+    /// - 官方 hbbs 成功时返回空响应体；
+    /// - 部分自建开源 API 成功时返回 `{"code":0,"message":"success",...}`（且无非空 `error` 字段）。
+    fn is_audit_ok_body(text: &str) -> bool {
+        if text.trim().is_empty() {
+            return true;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return false;
+        };
+        let has_error = v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| !e.is_empty());
+        !has_error && v.get("code").and_then(|c| c.as_i64()) == Some(0)
     }
 
     fn set_conn_audit_primary_auth(&mut self, method: ConnAuditPrimaryAuth) {
@@ -7622,5 +7639,24 @@ mod test {
         assert!(resolve_custom_drop_path("$DESKTOP$/report.pdf", &[])
             .unwrap()
             .is_ok());
+    }
+
+    #[test]
+    fn audit_ok_body_accepts_empty_and_code_zero_json() {
+        assert!(Connection::is_audit_ok_body(""));
+        assert!(Connection::is_audit_ok_body("   \n"));
+        assert!(Connection::is_audit_ok_body(
+            r#"{"code":0,"message":"success","data":""}"#
+        ));
+        assert!(!Connection::is_audit_ok_body(
+            r#"{"code":0,"error":"db write failed"}"#
+        ));
+        assert!(!Connection::is_audit_ok_body(
+            r#"{"code":1,"message":"fail"}"#
+        ));
+        assert!(!Connection::is_audit_ok_body(
+            r#"{"error":"internal error"}"#
+        ));
+        assert!(!Connection::is_audit_ok_body("<html>maintenance</html>"));
     }
 }

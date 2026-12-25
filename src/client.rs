@@ -315,11 +315,13 @@ impl Client {
         };
 
         if crate::get_ipv6_punch_enabled() {
-            // 定制（2026-10-28）：等探测完成，否则下面 get_ipv6_socket() 拿到的
-            // 可能仍是上一轮的旧地址（甚至 None），打洞会用到失效源地址。
-            if let Some(job) = crate::test_ipv6().await {
-                job.await.ok();
-            }
+            // 定制：与服务端 start_ipv6 对齐，探测挪到后台不阻塞当前建链；
+            // 本次直接复用已有缓存，拿不到时由 TCP/中继兜底，避免弱网/代理下卡数秒。
+            tokio::spawn(async {
+                if let Some(job) = crate::test_ipv6().await {
+                    let _ = job.await;
+                }
+            });
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
