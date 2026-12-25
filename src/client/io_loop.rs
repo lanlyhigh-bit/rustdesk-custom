@@ -2414,20 +2414,22 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::error!("failed to handle cliprdr msg: {}", e);
                     }
                 } else {
-                    out_msgs = unix_file_clip::serve_clip_messages(
+                    out_msgs = unix_file_clip::serve_clip_messages_async(
                         ClipboardSide::Client,
                         clip,
                         self.client_conn_id,
-                    );
+                    )
+                    .await;
                 }
 
                 #[cfg(not(target_os = "macos"))]
                 {
-                    out_msgs = unix_file_clip::serve_clip_messages(
+                    out_msgs = unix_file_clip::serve_clip_messages_async(
                         ClipboardSide::Client,
                         clip,
                         self.client_conn_id,
-                    );
+                    )
+                    .await;
                 }
 
                 for msg in out_msgs.into_iter() {

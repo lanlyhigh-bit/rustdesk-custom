@@ -177,7 +177,7 @@ impl PasteTask {
                         } else if file_contents.msg_flags != 0x01 {
                             retry_count += 1;
                             if retry_count > RECV_RETRY_TIMES {
-                                task_handle.progress.error = Some(CliprdrError::InvalidRequest {
+                                task_handle.on_error(CliprdrError::InvalidRequest {
                                     description: format!(
                                         "Failed to read file contents, stream id: {}, msg_flags: {}",
                                         file_contents.stream_id,

@@ -314,7 +314,7 @@ pub mod unix_file_clip {
                 requested_format_id: _requested_format_id,
             } => {
                 log::debug!("requested format id: {}", _requested_format_id);
-                let format_data = serv_files::get_file_list_pdu();
+                let format_data = serv_files::get_file_list_pdu_for_conn(conn_id);
                 if !format_data.is_empty() {
                     return vec![clip_2_msg(ClipboardFile::FormatDataResponse {
                         msg_flags: 1,
@@ -431,5 +431,47 @@ pub mod unix_file_clip {
             }
         }
         vec![]
+    }
+
+    /// 异步封装：将可能发生阻塞 I/O（尤其是 macOS 受 TCC 保护目录的 `open()` 挂起）的
+    /// `FileContentsRequest` 放到 `spawn_blocking` 并施加超时保护，避免拖死连接循环或耗尽 Tokio worker。
+    pub async fn serve_clip_messages_async(
+        side: ClipboardSide,
+        clip: ClipboardFile,
+        conn_id: i32,
+    ) -> Vec<Message> {
+        const FILE_CONTENTS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        let stream_id = match &clip {
+            ClipboardFile::FileContentsRequest { stream_id, .. } => Some(*stream_id),
+            _ => None,
+        };
+        let Some(stream_id) = stream_id else {
+            return serve_clip_messages(side, clip, conn_id);
+        };
+        let task = hbb_common::tokio::task::spawn_blocking(move || {
+            serve_clip_messages(side, clip, conn_id)
+        });
+        match hbb_common::tokio::time::timeout(FILE_CONTENTS_READ_TIMEOUT, task).await {
+            Ok(Ok(msgs)) => msgs,
+            Ok(Err(e)) => {
+                log::error!("clipboard file read task failed: {e}");
+                vec![resp_file_contents_fail(stream_id)]
+            }
+            Err(_) => {
+                #[cfg(target_os = "macos")]
+                log::error!(
+                    "clipboard file read timed out after {:?} (conn {}); check macOS Full Disk Access / Files & Folders permission",
+                    FILE_CONTENTS_READ_TIMEOUT,
+                    conn_id
+                );
+                #[cfg(not(target_os = "macos"))]
+                log::error!(
+                    "clipboard file read timed out after {:?} (conn {})",
+                    FILE_CONTENTS_READ_TIMEOUT,
+                    conn_id
+                );
+                vec![resp_file_contents_fail(stream_id)]
+            }
+        }
     }
 }

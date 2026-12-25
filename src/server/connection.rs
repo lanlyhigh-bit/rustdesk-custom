@@ -3363,20 +3363,22 @@ impl Connection {
                                         });
                                 }
                             } else {
-                                out_msgs = unix_file_clip::serve_clip_messages(
+                                out_msgs = unix_file_clip::serve_clip_messages_async(
                                     ClipboardSide::Host,
                                     clip,
                                     self.inner.id(),
-                                );
+                                )
+                                .await;
                             }
 
                             #[cfg(not(target_os = "macos"))]
                             {
-                                out_msgs = unix_file_clip::serve_clip_messages(
+                                out_msgs = unix_file_clip::serve_clip_messages_async(
                                     ClipboardSide::Host,
                                     clip,
                                     self.inner.id(),
-                                );
+                                )
+                                .await;
                             }
 
                             for msg in out_msgs.into_iter() {

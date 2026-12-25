@@ -174,6 +174,7 @@ impl PasteboardContext {
     }
 
     fn temp_files_count() -> usize {
+        const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(300);
         let mut count = 0;
         if let Ok(entries) = std::fs::read_dir("/tmp") {
             for entry in entries {
@@ -183,6 +184,17 @@ impl PasteboardContext {
                         if let Some(file_name) = path.file_name() {
                             if let Some(file_name_str) = file_name.to_str() {
                                 if file_name_str.starts_with(TEMP_FILE_PREFIX) {
+                                    // 异常中断残留的过期占位文件自动清理，避免累计到 3 个后永久阻断粘贴。
+                                    let is_stale = entry
+                                        .metadata()
+                                        .ok()
+                                        .and_then(|m| m.modified().ok())
+                                        .and_then(|t| t.elapsed().ok())
+                                        .map(|age| age > STALE_TEMP_FILE_AGE)
+                                        .unwrap_or(false);
+                                    if is_stale && std::fs::remove_file(&path).is_ok() {
+                                        continue;
+                                    }
                                     count += 1;
                                 }
                             }

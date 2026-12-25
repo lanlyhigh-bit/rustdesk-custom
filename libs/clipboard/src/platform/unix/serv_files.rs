@@ -5,7 +5,9 @@ use hbb_common::{
     log,
 };
 use parking_lot::Mutex;
-use std::{path::PathBuf, sync::Arc, time::SystemTime, usize};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime, usize};
+
+const MAX_CONN_SNAPSHOTS: usize = 32;
 
 lazy_static::lazy_static! {
     // local files are cached, this value should not be changed when copying files
@@ -54,14 +56,23 @@ fn fingerprint(files: &[String]) -> Vec<FileSig> {
         .collect()
 }
 
+#[derive(Default, Clone)]
+struct ConnFileSnapshot {
+    file_list: Vec<Arc<Mutex<LocalFile>>>,
+    first_file_index: usize,
+}
+
 #[derive(Default)]
 struct ClipFiles {
     files: Vec<String>,
     // Fingerprint of `files` (same len/order); detects in-place edits on re-copy.
     sigs: Vec<FileSig>,
-    file_list: Vec<LocalFile>,
+    file_list: Vec<Arc<Mutex<LocalFile>>>,
     first_file_index: usize,
     files_pdu: Vec<u8>,
+    // 按连接保存 FormatDataRequest 时的文件列表快照（仅克隆 Arc），避免传输大文件期间
+    // 本机剪贴板变更覆盖正在拉取的文件索引。
+    conn_snapshots: HashMap<i32, ConnFileSnapshot>,
 }
 
 impl ClipFiles {
@@ -71,6 +82,7 @@ impl ClipFiles {
         self.file_list.clear();
         self.first_file_index = usize::MAX;
         self.files_pdu.clear();
+        self.conn_snapshots.clear();
     }
 
     fn sync_files(
@@ -82,12 +94,15 @@ impl ClipFiles {
             .iter()
             .map(|s| PathBuf::from(s))
             .collect::<Vec<_>>();
-        self.file_list = construct_file_list(&clipboard_paths)?;
-        self.first_file_index = self
-            .file_list
+        let raw_list = construct_file_list(&clipboard_paths)?;
+        self.first_file_index = raw_list
             .iter()
             .position(|f| !f.path.is_dir())
             .unwrap_or(usize::MAX);
+        self.file_list = raw_list
+            .into_iter()
+            .map(|f| Arc::new(Mutex::new(f)))
+            .collect();
         self.files = clipboard_files.to_vec();
         self.sigs = sigs;
         Ok(())
@@ -97,22 +112,50 @@ impl ClipFiles {
         let mut data = BytesMut::with_capacity(4 + 592 * self.file_list.len());
         data.put_u32_le(self.file_list.len() as u32);
         for file in self.file_list.iter() {
-            data.put(file.as_bin()?.as_slice());
+            data.put(file.lock().as_bin()?.as_slice());
         }
         self.files_pdu = data.to_vec();
         Ok(())
     }
 
-    fn get_files_for_audit(&self, request: &FileContentsRequest) -> Option<ClipboardFile> {
+    fn snapshot_for_conn(&mut self, conn_id: i32) -> Vec<u8> {
+        if self.conn_snapshots.len() >= MAX_CONN_SNAPSHOTS
+            && !self.conn_snapshots.contains_key(&conn_id)
+        {
+            self.conn_snapshots.clear();
+        }
+        self.conn_snapshots.insert(
+            conn_id,
+            ConnFileSnapshot {
+                file_list: self.file_list.clone(),
+                first_file_index: self.first_file_index,
+            },
+        );
+        self.files_pdu.clone()
+    }
+
+    fn active_list(&self, conn_id: i32) -> (&[Arc<Mutex<LocalFile>>], usize) {
+        if let Some(snap) = self.conn_snapshots.get(&conn_id) {
+            (&snap.file_list, snap.first_file_index)
+        } else {
+            (&self.file_list, self.first_file_index)
+        }
+    }
+
+    fn get_files_for_audit(
+        file_list: &[Arc<Mutex<LocalFile>>],
+        first_file_index: usize,
+        request: &FileContentsRequest,
+    ) -> Option<ClipboardFile> {
         if let FileContentsRequest::Range {
             file_idx, offset, ..
         } = request
         {
-            if *file_idx == self.first_file_index && *offset == 0 {
-                let files: Vec<(String, u64)> = self
-                    .file_list
+            if *file_idx == first_file_index && *offset == 0 {
+                let files: Vec<(String, u64)> = file_list
                     .iter()
                     .filter_map(|f| {
+                        let f = f.lock();
                         if f.path.is_file() {
                             Some((f.path.to_string_lossy().to_string(), f.size))
                         } else {
@@ -129,121 +172,105 @@ impl ClipFiles {
         }
         None
     }
+}
 
-    fn serve_file_contents(
-        &mut self,
-        conn_id: i32,
-        request: FileContentsRequest,
-    ) -> Result<ClipboardFile, CliprdrError> {
-        let (file_idx, file_contents_resp) = match request {
-            FileContentsRequest::Size {
+fn decode_file_contents_request(
+    stream_id: i32,
+    list_index: i32,
+    dw_flags: i32,
+    n_position_low: i32,
+    n_position_high: i32,
+    cb_requested: i32,
+) -> Result<FileContentsRequest, CliprdrError> {
+    let file_idx = usize::try_from(list_index).map_err(|_| CliprdrError::InvalidRequest {
+        description: format!("negative file index {list_index}"),
+    })?;
+    if dw_flags == 0x1 {
+        Ok(FileContentsRequest::Size {
+            stream_id,
+            file_idx,
+        })
+    } else if dw_flags == 0x2 {
+        // 先转无符号 u32 再扩宽为 u64，避免 >2GB 偏移时 i32 符号扩展污染高 32 位。
+        let offset = ((n_position_high as u32) as u64) << 32 | ((n_position_low as u32) as u64);
+        let length = (cb_requested as u32) as u64;
+        Ok(FileContentsRequest::Range {
+            stream_id,
+            file_idx,
+            offset,
+            length,
+        })
+    } else {
+        Err(CliprdrError::InvalidRequest {
+            description: format!("got invalid FileContentsRequest, dw_flags: {dw_flags}"),
+        })
+    }
+}
+
+fn serve_file_contents_unlocked(
+    conn_id: i32,
+    target: Arc<Mutex<LocalFile>>,
+    next_file: Option<Arc<Mutex<LocalFile>>>,
+    request: FileContentsRequest,
+) -> Result<ClipboardFile, CliprdrError> {
+    let file_contents_resp = match request {
+        FileContentsRequest::Size {
+            stream_id,
+            file_idx,
+        } => {
+            log::debug!("file contents (size) requested from conn: {}", conn_id);
+            let file = target.lock();
+            log::debug!("conn {} requested file-{}: {}", conn_id, file_idx, file.name);
+            ClipboardFile::FileContentsResponse {
+                msg_flags: 0x1,
                 stream_id,
-                file_idx,
-            } => {
-                log::debug!("file contents (size) requested from conn: {}", conn_id);
-                let Some(file) = self.file_list.get(file_idx) else {
-                    log::error!(
-                        "invalid file index {} requested from conn: {}",
-                        file_idx,
-                        conn_id
-                    );
-                    return Err(CliprdrError::InvalidRequest {
-                        description: format!(
-                            "invalid file index {} requested from conn: {}",
-                            file_idx, conn_id
-                        ),
-                    });
-                };
-
-                log::debug!(
-                    "conn {} requested file-{}: {}",
-                    conn_id,
-                    file_idx,
-                    file.name
-                );
-
-                let size = file.size;
-                (
-                    file_idx,
-                    ClipboardFile::FileContentsResponse {
-                        msg_flags: 0x1,
-                        stream_id,
-                        requested_data: size.to_le_bytes().to_vec(),
-                    },
-                )
-            }
-            FileContentsRequest::Range {
-                stream_id,
-                file_idx,
-                offset,
-                length,
-            } => {
-                log::debug!(
-                    "file contents (range from {} length {}) request from conn: {}",
-                    offset,
-                    length,
-                    conn_id
-                );
-                let Some(file) = self.file_list.get_mut(file_idx) else {
-                    log::error!(
-                        "invalid file index {} requested from conn: {}",
-                        file_idx,
-                        conn_id
-                    );
-                    return Err(CliprdrError::InvalidRequest {
-                        description: format!(
-                            "invalid file index {} requested from conn: {}",
-                            file_idx, conn_id
-                        ),
-                    });
-                };
-                log::debug!(
-                    "conn {} requested file-{}: {}",
-                    conn_id,
-                    file_idx,
-                    file.name
-                );
-
-                if offset > file.size {
-                    log::error!("invalid reading offset requested from conn: {}", conn_id);
-                    return Err(CliprdrError::InvalidRequest {
-                        description: format!(
-                            "invalid reading offset requested from conn: {}",
-                            conn_id
-                        ),
-                    });
-                }
-                let read_size = if offset + length > file.size {
-                    file.size - offset
-                } else {
-                    length
-                };
-
-                let mut buf = vec![0u8; read_size as usize];
-
-                file.read_exact_at(&mut buf, offset)?;
-
-                (
-                    file_idx,
-                    ClipboardFile::FileContentsResponse {
-                        msg_flags: 0x1,
-                        stream_id,
-                        requested_data: buf,
-                    },
-                )
-            }
-        };
-
-        log::debug!("file contents sent to conn: {}", conn_id);
-        // hot reload next file
-        for next_file in self.file_list.iter_mut().skip(file_idx + 1) {
-            if !next_file.is_dir {
-                next_file.load_handle()?;
-                break;
+                requested_data: file.size.to_le_bytes().to_vec(),
             }
         }
-        Ok(file_contents_resp)
+        FileContentsRequest::Range {
+            stream_id,
+            file_idx,
+            offset,
+            length,
+        } => {
+            log::debug!(
+                "file contents (range from {} length {}) request from conn: {}",
+                offset,
+                length,
+                conn_id
+            );
+            let mut file = target.lock();
+            log::debug!("conn {} requested file-{}: {}", conn_id, file_idx, file.name);
+
+            if offset > file.size {
+                log::error!("invalid reading offset requested from conn: {}", conn_id);
+                return Err(CliprdrError::InvalidRequest {
+                    description: format!(
+                        "invalid reading offset requested from conn: {}",
+                        conn_id
+                    ),
+                });
+            }
+            let read_size = length.min(file.size.saturating_sub(offset));
+            let mut buf = vec![0u8; read_size as usize];
+            file.read_exact_at(&mut buf, offset)?;
+
+            ClipboardFile::FileContentsResponse {
+                msg_flags: 0x1,
+                stream_id,
+                requested_data: buf,
+            }
+        }
+    };
+
+    log::debug!("file contents sent to conn: {}", conn_id);
+    // 预热下一个文件失败时仅记录日志，避免无权限的后续文件误伤当前已读成功的文件。
+    if let Some(next_file) = next_file {
+        if let Err(e) = next_file.lock().load_handle() {
+            log::debug!("hot reload next clipboard file skipped: {:?}", e);
+        }
     }
+    Ok(file_contents_resp)
 }
 
 #[inline]
@@ -260,33 +287,55 @@ pub fn read_file_contents(
     n_position_high: i32,
     cb_requested: i32,
 ) -> Vec<Result<ClipboardFile, CliprdrError>> {
-    let fcr = if dw_flags == 0x1 {
-        FileContentsRequest::Size {
-            stream_id,
-            file_idx: list_index as usize,
-        }
-    } else if dw_flags == 0x2 {
-        let offset = (n_position_high as u64) << 32 | n_position_low as u64;
-        let length = cb_requested as u64;
-
-        FileContentsRequest::Range {
-            stream_id,
-            file_idx: list_index as usize,
-            offset,
-            length,
-        }
-    } else {
-        return vec![Err(CliprdrError::InvalidRequest {
-            description: format!("got invalid FileContentsRequest, dw_flats: {dw_flags}"),
-        })];
+    let fcr = match decode_file_contents_request(
+        stream_id,
+        list_index,
+        dw_flags,
+        n_position_low,
+        n_position_high,
+        cb_requested,
+    ) {
+        Ok(req) => req,
+        Err(e) => return vec![Err(e)],
     };
 
-    let mut clip_files = CLIP_FILES.lock();
+    let file_idx = match &fcr {
+        FileContentsRequest::Size { file_idx, .. }
+        | FileContentsRequest::Range { file_idx, .. } => *file_idx,
+    };
+
+    // 仅在取目标文件句柄 Arc 与审计信息时短暂持有全局锁，文件 open/read 放在锁外执行，
+    // 防止 macOS TCC 文件夹授权弹窗或慢 I/O 永久死锁全局剪贴板服务。
+    let (target, next_file, audit_msg) = {
+        let clip_files = CLIP_FILES.lock();
+        let (list, first_file_index) = clip_files.active_list(conn_id);
+        let Some(target) = list.get(file_idx).cloned() else {
+            log::error!(
+                "invalid file index {} requested from conn: {}",
+                file_idx,
+                conn_id
+            );
+            return vec![Err(CliprdrError::InvalidRequest {
+                description: format!(
+                    "invalid file index {} requested from conn: {}",
+                    file_idx, conn_id
+                ),
+            })];
+        };
+        let next_file = list
+            .iter()
+            .skip(file_idx + 1)
+            .find(|f| !f.lock().is_dir)
+            .cloned();
+        let audit_msg = ClipFiles::get_files_for_audit(list, first_file_index, &fcr);
+        (target, next_file, audit_msg)
+    };
+
     let mut res = vec![];
-    if let Some(files_res) = clip_files.get_files_for_audit(&fcr) {
+    if let Some(files_res) = audit_msg {
         res.push(Ok(files_res));
     }
-    res.push(clip_files.serve_file_contents(conn_id, fcr));
+    res.push(serve_file_contents_unlocked(conn_id, target, next_file, fcr));
     res
 }
 
@@ -307,6 +356,10 @@ pub fn sync_files(files: &[String]) -> Result<(), CliprdrError> {
 
 pub fn get_file_list_pdu() -> Vec<u8> {
     CLIP_FILES.lock().files_pdu.clone()
+}
+
+pub fn get_file_list_pdu_for_conn(conn_id: i32) -> Vec<u8> {
+    CLIP_FILES.lock().snapshot_for_conn(conn_id)
 }
 
 #[cfg(test)]
@@ -385,8 +438,11 @@ mod sig_test {
         assert!(sigs[0].is_dir);
     }
 
+    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn recopy_after_edit_refreshes_cached_size() {
+        let _guard = GLOBAL_TEST_LOCK.lock();
         let tmp = TmpDir::new("recopy");
         let file = tmp.join("doc.bin");
         fs::write(&file, b"v1").unwrap(); // 2 bytes
@@ -400,7 +456,7 @@ mod sig_test {
         {
             let cache = CLIP_FILES.lock();
             let idx = cache.first_file_index;
-            assert_eq!(cache.file_list[idx].size, 2);
+            assert_eq!(cache.file_list[idx].lock().size, 2);
         }
 
         // In-place edit grows the file; the re-copy must rebuild. Pre-fix the
@@ -410,9 +466,83 @@ mod sig_test {
         {
             let cache = CLIP_FILES.lock();
             let idx = cache.first_file_index;
-            assert_eq!(cache.file_list[idx].size, 12);
+            assert_eq!(cache.file_list[idx].lock().size, 12);
         }
 
         clear_files(); // leave the global clean for other tests
+    }
+
+    #[test]
+    fn decode_offset_above_2gb_without_sign_extension() {
+        // 0x8000_0000 作为 i32 是 i32::MIN (-2147483648)，转换后必须为 2 GiB 而非高位全 1
+        let req = decode_file_contents_request(1, 0, 0x2, i32::MIN, 0, 262_144).unwrap();
+        match req {
+            FileContentsRequest::Range {
+                offset, length, ..
+            } => {
+                assert_eq!(offset, 0x8000_0000u64);
+                assert_eq!(length, 262_144u64);
+            }
+            _ => panic!("expected Range request"),
+        }
+        assert!(decode_file_contents_request(1, -1, 0x2, 0, 0, 16).is_err());
+    }
+
+    #[test]
+    fn conn_snapshot_survives_clipboard_overwrite() {
+        let _guard = GLOBAL_TEST_LOCK.lock();
+        let tmp = TmpDir::new("snap");
+        let file1 = tmp.join("first.bin");
+        let file2 = tmp.join("second.bin");
+        fs::write(&file1, b"hello_first").unwrap();
+        fs::write(&file2, b"world_second").unwrap();
+
+        clear_files();
+        sync_files(&[path_str(&file1)]).unwrap();
+        assert!(!get_file_list_pdu_for_conn(42).is_empty());
+
+        // 模拟粘贴途中本机复制了另一个文件
+        sync_files(&[path_str(&file2)]).unwrap();
+
+        // 连接 42 仍应从自己的快照读到 first.bin
+        let resp = read_file_contents(42, 7, 0, 0x2, 0, 0, 11);
+        let data = resp
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .find_map(|msg| match msg {
+                ClipboardFile::FileContentsResponse { requested_data, .. } => Some(requested_data),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(data, b"hello_first");
+        clear_files();
+    }
+
+    #[test]
+    fn unreadable_next_file_does_not_fail_current_read() {
+        let _guard = GLOBAL_TEST_LOCK.lock();
+        let tmp = TmpDir::new("next_err");
+        let file1 = tmp.join("ok.bin");
+        let file2 = tmp.join("vanished.bin");
+        fs::write(&file1, b"ok_payload").unwrap();
+        fs::write(&file2, b"will_vanish").unwrap();
+
+        clear_files();
+        sync_files(&[path_str(&file1), path_str(&file2)]).unwrap();
+        assert!(!get_file_list_pdu_for_conn(99).is_empty());
+
+        // 在读取第一个文件前删掉第二个文件，验证预热失败不会误伤第一个文件的读取
+        fs::remove_file(&file2).unwrap();
+        let resp = read_file_contents(99, 1, 0, 0x2, 0, 0, 10);
+        let data = resp
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .find_map(|msg| match msg {
+                ClipboardFile::FileContentsResponse { requested_data, .. } => Some(requested_data),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(data, b"ok_payload");
+        clear_files();
     }
 }
