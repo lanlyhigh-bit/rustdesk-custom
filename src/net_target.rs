@@ -112,6 +112,9 @@ pub async fn pick_reachable(target: &str) -> String {
 
 /// 按目标地址族（`want_ipv4`）从 `target` 的 DNS 候选中择优返回 `ip:port`。
 ///
+/// 已停用（3.0.3）：手机报上来的 `peer_addr` 是它自己的局域网 IPv4，并不代表它会从
+/// IPv4 连入；强制同族会让被控端通告不可达的 IPv4 `local_addr`。仅保留供测试与后续参考。
+///
 /// 典型场景：被控端默认以 IPv6 注册到 `hbbs`，但局域网或纯 IPv4 控制端发起的
 /// `PunchHole` / `FetchLocalAddr` 携带的是 IPv4 地址。若被控端仍用 IPv6 连 `hbbs`
 /// 建打洞 socket，跨地址族打洞必败并被迫回落中继；按对端地址族选同族 `hbbs` 地址

@@ -793,9 +793,7 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let peer_addr = AddrMangle::decode(&fla.socket_addr);
         log::debug!("Handle intranet from {:?}", peer_addr);
-        let target_host =
-            crate::net_target::pick_reachable_for_family(&self.host, peer_addr.is_ipv4()).await;
-        let mut socket = connect_tcp(&*target_host, CONNECT_TIMEOUT).await?;
+        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
         let local_addr = socket.local_addr();
         // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
         let local_addr: SocketAddr =
@@ -874,10 +872,8 @@ impl RendezvousMediator {
             return Ok(());
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
-        let punch_host =
-            crate::net_target::pick_reachable_for_family(&self.host, peer_addr.is_ipv4()).await;
         let mut socket = {
-            let socket = connect_tcp(&*punch_host, CONNECT_TIMEOUT).await?;
+            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // it can not be async here, because local_addr can not be reused, we must close the connection before use it again.
