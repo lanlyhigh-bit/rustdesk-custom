@@ -1204,13 +1204,14 @@ class InputModel {
   // 三指滚动速度与原来一致（1 格 = 4 / scrollSpeed 个逻辑像素）；双指滚动按
   // [_kTwoFingerScrollScale] 降速以贴合单屏精细阅读手感。
   // Linux 被控端的 trackpad 也是按整格处理，保留原来的整格方式。
-  // 2026-12-25：增加 16ms 合包节流（120Hz 高刷屏减半小包、防弱网积压）与抬手惯性减速滚动。
+  // 2026-12-25：33ms（~30Hz）合包节流与远程视频帧率对齐，降低 4K/弱网重绘冲击；
+  // 抬手惯性采用短促衰减（高门槛 + 快刹停），兼顾刷长页效率与避免持久重绘卡顿。
   static const double _kTwoFingerScrollScale = 0.25;
-  static const int _kGestureScrollFlushIntervalMs = 16;
-  static const double _kGestureFlingMinVelocity = 180.0;
-  static const double _kGestureFlingMaxVelocity = 4000.0;
-  static const double _kGestureFlingStopVelocity = 45.0;
-  static const double _kGestureFlingDecay = 0.90;
+  static const int _kGestureScrollFlushIntervalMs = 33;
+  static const double _kGestureFlingMinVelocity = 350.0;
+  static const double _kGestureFlingMaxVelocity = 3200.0;
+  static const double _kGestureFlingStopVelocity = 80.0;
+  static const double _kGestureFlingDecay = 0.78;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
   int _lastGestureScrollSendUs = 0;

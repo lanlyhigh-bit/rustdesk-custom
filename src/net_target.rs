@@ -62,6 +62,36 @@ pub async fn pick_reachable(target: &str) -> String {
     }
 }
 
+/// 按目标地址族（`want_ipv4`）从 `target` 的 DNS 候选中择优返回 `ip:port`。
+///
+/// 典型场景：被控端默认以 IPv6 注册到 `hbbs`，但局域网或纯 IPv4 控制端发起的
+/// `PunchHole` / `FetchLocalAddr` 携带的是 IPv4 地址。若被控端仍用 IPv6 连 `hbbs`
+/// 建打洞 socket，跨地址族打洞必败并被迫回落中继；按对端地址族选同族 `hbbs` 地址
+/// 即可拿到同族 `local_addr`，实现局域网/公网 IPv4 毫秒级直连。
+/// 若 `target` 没有匹配地址族的记录，则原样返回（不破坏纯 IPv6 环境）。
+pub async fn pick_reachable_for_family(target: &str, want_ipv4: bool) -> String {
+    if should_skip_probe(target) {
+        return target.to_owned();
+    }
+    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
+        Ok(it) => it.filter(|a| a.is_ipv4() == want_ipv4).collect(),
+        Err(err) => {
+            log::debug!("pick_reachable_for_family: lookup {target} failed: {err}");
+            return target.to_owned();
+        }
+    };
+    if addrs.is_empty() {
+        return target.to_owned();
+    }
+    if addrs.len() == 1 {
+        return addrs[0].to_string();
+    }
+    match probe_best_addr(&addrs).await {
+        Some((_, addr)) => addr.to_string(),
+        None => addrs[0].to_string(),
+    }
+}
+
 /// 并发 TCP 探测候选地址并短路择优：
 /// - 全局单播 IPv6（2000::/3）优先，避免隧道/旁路由 split DNS 将内网 A/ULA 源地址 SNAT 导致打洞失败；
 /// - 一旦全局 IPv6 连通立即返回，无需等待其他不可达候选超时；
@@ -181,6 +211,18 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(200),
             "expected short-circuit, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pick_reachable_for_family_preserves_ip_literal_and_scheme() {
+        assert_eq!(
+            pick_reachable_for_family("127.0.0.1:21116", true).await,
+            "127.0.0.1:21116"
+        );
+        assert_eq!(
+            pick_reachable_for_family("wss://example.com/ws", true).await,
+            "wss://example.com/ws"
         );
     }
 }
