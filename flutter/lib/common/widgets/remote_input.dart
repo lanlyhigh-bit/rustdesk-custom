@@ -117,6 +117,12 @@ class _RawTouchGestureDetectorRegionState
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
   @override
+  void dispose() {
+    inputModel.disposeGestureScroll();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return RawGestureDetector(
       child: widget.child,
@@ -137,6 +143,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onTapDown(TapDownDetails d) async {
+    inputModel.stopGestureScrollFling();
     lastDeviceKind = d.kind;
     _lastTapDownGlobalPosition = d.globalPosition;
     if (isNotTouchBasedDevice()) {
@@ -352,6 +359,7 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
+    inputModel.stopGestureScrollFling();
     final TapDownDetails? lastTapDownDetails = _lastTapDownDetails;
     _lastTapDownDetails = null;
     lastDeviceKind = d.kind ?? lastDeviceKind;
@@ -438,15 +446,23 @@ class _RawTouchGestureDetectorRegionState
   }
 
   // Reset `_touchModePanStarted` if the one-finger pan gesture is cancelled
-  // or rejected by the gesture arena. Without this, the flag can remain
-  // stuck in the "started" state and cause issues such as the Magic Mouse
-  // double-click problem on iPad with magic mouse.
+  // or rejected by the gesture arena (including transitioning to a two-finger
+  // gesture when one finger lands slightly before the other). Also release the
+  // left mouse button if touch-mode pan had already pressed it down.
   onOneFingerPanCancel() {
+    final wasTouchPanning = _touchModePanStarted;
     _touchModePanStarted = false;
+    if (wasTouchPanning &&
+        handleTouch &&
+        !isNotTouchBasedDevice() &&
+        !inputModel.relativeMouseMode.value) {
+      inputModel.sendMouse('up', MouseButtons.left);
+    }
   }
 
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
+    inputModel.stopGestureScrollFling();
     _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) {
       return;
@@ -533,19 +549,38 @@ class _RawTouchGestureDetectorRegionState
   // Two-finger vertical scroll (mobile). Disabled when the peer is an Android
   // device, matching the legacy three-finger behavior.
   onTwoFingerScrollStart(DragStartDetails d) async {
+    inputModel.stopGestureScrollFling();
+    _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) return;
     if (ffi.ffiModel.isPeerAndroid) return;
+    // 双保险：若首帧单指落屏已触发左键按下，切入双指滚动时立即抬起避免拖选串扰。
+    if (_touchModePanStarted) {
+      _touchModePanStarted = false;
+      if (handleTouch && !inputModel.relativeMouseMode.value) {
+        await inputModel.sendMouse('up', MouseButtons.left);
+      }
+    }
     inputModel.resetGestureScroll();
+    // 触控模式下先将远端光标定位到双指落点，实现「指哪滚哪」。
+    if (handleTouch &&
+        !inputModel.relativeMouseMode.value &&
+        !ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy) &&
+        ffi.cursorModel.isInRemoteRect(d.localPosition)) {
+      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
+    }
   }
 
   onTwoFingerScrollUpdate(DragUpdateDetails d) async {
     if (isNotTouchBasedDevice()) return;
-    if (canvasLocked) return;
     if (ffi.ffiModel.isPeerAndroid) return;
     _accumulateGestureScroll(d.delta.dy, twoFinger: true);
   }
 
-  onTwoFingerScrollEnd(DragEndDetails d) async {}
+  onTwoFingerScrollEnd(DragEndDetails d) async {
+    if (isNotTouchBasedDevice()) return;
+    if (ffi.ffiModel.isPeerAndroid) return;
+    inputModel.endGestureScroll(d.velocity.pixelsPerSecond.dy, twoFinger: true);
+  }
 
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
@@ -613,6 +648,7 @@ class _RawTouchGestureDetectorRegionState
           ..onTwoFingerScaleUpdate = onTwoFingerScaleUpdate
           ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
           ..twoFingerScrollEnabled = inputModel.isScrollGestureTwoFinger
+          ..canvasLocked = canvasLocked
           ..onTwoFingerScrollStart = onTwoFingerScrollStart
           ..onTwoFingerScrollUpdate = onTwoFingerScrollUpdate
           ..onTwoFingerScrollEnd = onTwoFingerScrollEnd

@@ -1204,10 +1204,59 @@ class InputModel {
   // 三指滚动速度与原来一致（1 格 = 4 / scrollSpeed 个逻辑像素）；双指滚动按
   // [_kTwoFingerScrollScale] 降速以贴合单屏精细阅读手感。
   // Linux 被控端的 trackpad 也是按整格处理，保留原来的整格方式。
+  // 2026-12-25：增加 16ms 合包节流（120Hz 高刷屏减半小包、防弱网积压）与抬手惯性减速滚动。
   static const double _kTwoFingerScrollScale = 0.25;
+  static const int _kGestureScrollFlushIntervalMs = 16;
+  static const double _kGestureFlingMinVelocity = 180.0;
+  static const double _kGestureFlingMaxVelocity = 4000.0;
+  static const double _kGestureFlingStopVelocity = 45.0;
+  static const double _kGestureFlingDecay = 0.90;
   double _gestureScrollUnsent = 0;
+  String _gestureScrollPendingType = 'wheel';
+  int _lastGestureScrollSendUs = 0;
+  Timer? _gestureScrollFlushTimer;
+  Timer? _gestureScrollFlingTimer;
+  double _gestureScrollFlingVelocity = 0.0;
+  bool _gestureScrollFlingTwoFinger = true;
 
-  void resetGestureScroll() => _gestureScrollUnsent = 0;
+  void resetGestureScroll() {
+    _gestureScrollFlushTimer?.cancel();
+    _gestureScrollFlushTimer = null;
+    _gestureScrollUnsent = 0;
+    _lastGestureScrollSendUs = 0;
+  }
+
+  void stopGestureScrollFling() {
+    _gestureScrollFlingTimer?.cancel();
+    _gestureScrollFlingTimer = null;
+    _gestureScrollFlingVelocity = 0.0;
+  }
+
+  void disposeGestureScroll() {
+    stopGestureScrollFling();
+    resetGestureScroll();
+  }
+
+  void _flushGestureScroll() {
+    _gestureScrollFlushTimer?.cancel();
+    _gestureScrollFlushTimer = null;
+    if (isViewOnly || isViewCamera) {
+      _gestureScrollUnsent = 0;
+      return;
+    }
+    final int y = _gestureScrollUnsent.truncate();
+    if (y == 0) return;
+    _gestureScrollUnsent -= y.toDouble();
+    _lastGestureScrollSendUs = DateTime.now().microsecondsSinceEpoch;
+    bind.sessionSendMouse(
+        sessionId: sessionId,
+        msg: json.encode(modify({
+          'id': id,
+          'type': _gestureScrollPendingType,
+          'x': '0',
+          'y': y.toString(),
+        })));
+  }
 
   void gestureScroll(double fingerDy, {bool twoFinger = false}) {
     if (isViewOnly || isViewCamera) return;
@@ -1219,21 +1268,57 @@ class InputModel {
       perPx = 120 / 4 * _scrollSpeed; // WHEEL_DELTA 单位
       type = 'trackpad';
     } else if (platform == kPeerPlatformMacOS) {
-      perPx = 2.5 * _scrollSpeed; // 像素；macOS 一行约 10 像素
+      // 4.0 * 0.25 = 1.0 px/px，与原生触控板及 Windows 端滚动距离对齐
+      perPx = 4.0 * _scrollSpeed;
       type = 'trackpad';
     } else {
       perPx = _scrollSpeed / 4; // 整格
       type = 'wheel';
     }
     final scaledDy = twoFinger ? fingerDy * _kTwoFingerScrollScale : fingerDy;
+    _gestureScrollPendingType = type;
     _gestureScrollUnsent += scaledDy * perPx;
-    final int y = _gestureScrollUnsent.truncate();
-    if (y == 0) return;
-    _gestureScrollUnsent -= y.toDouble();
-    bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(
-            modify({'id': id, 'type': type, 'x': '0', 'y': y.toString()})));
+    if (_gestureScrollUnsent.truncate() == 0) return;
+
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
+    final intervalUs = _kGestureScrollFlushIntervalMs * 1000;
+    final elapsedUs = nowUs - _lastGestureScrollSendUs;
+    if (_lastGestureScrollSendUs == 0 || elapsedUs >= intervalUs) {
+      _flushGestureScroll();
+    } else if (_gestureScrollFlushTimer == null) {
+      final remainMs = ((intervalUs - elapsedUs) / 1000).ceil().clamp(1, _kGestureScrollFlushIntervalMs);
+      _gestureScrollFlushTimer =
+          Timer(Duration(milliseconds: remainMs), _flushGestureScroll);
+    }
+  }
+
+  void endGestureScroll(double velocityY, {bool twoFinger = false}) {
+    _flushGestureScroll();
+    stopGestureScrollFling();
+    if (isViewOnly || isViewCamera) return;
+    if (velocityY.abs() < _kGestureFlingMinVelocity) return;
+    _gestureScrollFlingVelocity = velocityY.clamp(
+      -_kGestureFlingMaxVelocity,
+      _kGestureFlingMaxVelocity,
+    );
+    _gestureScrollFlingTwoFinger = twoFinger;
+    _gestureScrollFlingTimer = Timer.periodic(
+      const Duration(milliseconds: _kGestureScrollFlushIntervalMs),
+      (_) {
+        if (isViewOnly || isViewCamera) {
+          stopGestureScrollFling();
+          return;
+        }
+        final dy = _gestureScrollFlingVelocity *
+            (_kGestureScrollFlushIntervalMs / 1000.0);
+        gestureScroll(dy, twoFinger: _gestureScrollFlingTwoFinger);
+        _gestureScrollFlingVelocity *= _kGestureFlingDecay;
+        if (_gestureScrollFlingVelocity.abs() < _kGestureFlingStopVelocity) {
+          _flushGestureScroll();
+          stopGestureScrollFling();
+        }
+      },
+    );
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
