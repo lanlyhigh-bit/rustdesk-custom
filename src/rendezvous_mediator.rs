@@ -358,6 +358,7 @@ impl RendezvousMediator {
                         let src = route_source(&addr);
                         if src != route_src {
                             log::info!("route to {} changed: {:?} -> {:?}, rebind", rz.host, route_src, src);
+                            crate::net_target::clear_cache();
                             let rebind_target = crate::net_target::pick_reachable(&rz.host).await;
                             match socket_client::rebind_udp_for(&rebind_target).await {
                                 Ok(Some((s, new_addr))) => {
@@ -419,6 +420,7 @@ impl RendezvousMediator {
                                     // in some case of network reconnect (dial IP network),
                                     // old UDP socket not work any more after network recover
                                     // 定制：重新择优（网络环境可能已变），而不是沿用解析顺序的第一个。
+                                    crate::net_target::clear_cache();
                                     let rebind_target = crate::net_target::pick_reachable(&rz.host).await;
                                     if let Some((s, new_addr)) = socket_client::rebind_udp_for(&rebind_target).await? {
                                         socket = s;
@@ -641,10 +643,15 @@ impl RendezvousMediator {
             // 连接；退避到点后再试一次 UDP（见 UDP_RETRY_AT）。
             || (retry_at > 0 && !udp_retry_due)
         {
-            return Self::start_tcp(server, host).await;
+            let res = Self::start_tcp(server, host).await;
+            if res.is_err() {
+                crate::net_target::clear_cache();
+            }
+            return res;
         }
         match Self::start_udp(server, host).await {
             Err(err) if err.to_string().contains(ERR_UDP_FALLBACK) => {
+                crate::net_target::clear_cache();
                 // 定制：从没成功过 ⇒ 判定 UDP 被拦，永久走 TCP，避免周期性自断；
                 // 成功过 ⇒ 多半是换网 / 地址轮换的临时状态，指数退避后再试。
                 if !UDP_EVER_OK.load(Ordering::SeqCst) {
@@ -713,7 +720,8 @@ impl RendezvousMediator {
             secure,
         );
 
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        let target = crate::net_target::pick_reachable(&self.host).await;
+        let mut socket = connect_tcp(target, CONNECT_TIMEOUT).await?;
 
         let mut msg_out = Message::new();
         let mut rr = RelayResponse {
@@ -801,7 +809,8 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let peer_addr = AddrMangle::decode(&fla.socket_addr);
         log::debug!("Handle intranet from {:?}", peer_addr);
-        let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+        let target = crate::net_target::pick_reachable_matching(&self.host, true).await;
+        let mut socket = connect_tcp(target, CONNECT_TIMEOUT).await?;
         let local_addr = socket.local_addr();
         // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
         let local_addr: SocketAddr =
@@ -881,7 +890,9 @@ impl RendezvousMediator {
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
         let mut socket = {
-            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+            let target =
+                crate::net_target::pick_reachable_matching(&self.host, peer_addr.is_ipv4()).await;
+            let socket = connect_tcp(target, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // it can not be async here, because local_addr can not be reused, we must close the connection before use it again.
@@ -905,7 +916,9 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let target =
+            crate::net_target::pick_reachable_matching(&self.host, peer_addr.is_ipv4()).await;
+        let (socket, addr) = new_direct_udp_for(&target).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         let socket_cloned = socket.clone();

@@ -10,7 +10,12 @@
 //! 只有一个候选、本身是 IP 字面量、或全部不可达时原样返回，行为与改造前一致
 //! （不新增失败模式，也不改变 relay/打洞的协议语义）。
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use hbb_common::{
     config::{use_ws, Config},
@@ -18,10 +23,52 @@ use hbb_common::{
     log, tokio,
 };
 
-/// 单地址 TCP 探测上限。并发执行，不叠加。
-const PROBE_TIMEOUT_MS: u64 = 300;
+/// 单地址 TCP 探测上限。并发执行，不叠加；适当放宽以容忍无线首包/ARP 抖动。
+const PROBE_TIMEOUT_MS: u64 = 1_000;
 /// 非全局 IPv6 先连通时，给未完成的全局 IPv6 留的宽限窗口（Happy Eyeballs）。
-const IPV6_GRACE_MS: u64 = 80;
+const IPV6_GRACE_MS: u64 = 200;
+/// 选址结果短期粘性缓存时长，避免高丢包无线下每次请求在 IPv4/IPv6 间反复横跳。
+const CACHE_TTL: Duration = Duration::from_secs(30);
+const CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AddrFilter {
+    Any,
+    V4,
+    V6,
+}
+
+fn cache() -> &'static Mutex<HashMap<(String, AddrFilter), (SocketAddr, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, AddrFilter), (SocketAddr, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(target: &str, filter: AddrFilter) -> Option<SocketAddr> {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (target.to_owned(), filter);
+    if let Some(&(addr, ts)) = map.get(&key) {
+        if ts.elapsed() < CACHE_TTL {
+            return Some(addr);
+        }
+        map.remove(&key);
+    }
+    None
+}
+
+fn cache_put(target: &str, filter: AddrFilter, addr: SocketAddr) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= CACHE_MAX_ENTRIES {
+        map.retain(|_, (_, ts)| ts.elapsed() < CACHE_TTL);
+    }
+    map.insert((target.to_owned(), filter), (addr, Instant::now()));
+}
+
+/// 清空选址粘性缓存。网络切换、出口路由变化或连接失败重试前调用，避免沿用失效地址。
+pub fn clear_cache() {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.clear();
+}
 
 /// 把 `host[:port]` 变成当前网络下可达的 `ip:port`。
 ///
@@ -32,6 +79,9 @@ const IPV6_GRACE_MS: u64 = 80;
 pub async fn pick_reachable(target: &str) -> String {
     if should_skip_probe(target) {
         return target.to_owned();
+    }
+    if let Some(cached) = cache_get(target, AddrFilter::Any) {
+        return cached.to_string();
     }
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
         Ok(it) => it.collect(),
@@ -45,6 +95,7 @@ pub async fn pick_reachable(target: &str) -> String {
     }
     match probe_best_addr(&addrs).await {
         Some((idx, addr)) => {
+            cache_put(target, AddrFilter::Any, addr);
             log::info!(
                 "pick_reachable: {target} -> {addr} (candidate {} of {})",
                 idx + 1,
@@ -60,6 +111,48 @@ pub async fn pick_reachable(target: &str) -> String {
             target.to_owned()
         }
     }
+}
+
+/// 与 `pick_reachable` 类似，但优先选择与对端同协议族（`prefer_ipv4`）的可达地址。
+///
+/// 用于被控端响应打洞 / 局域网直连时连回 `hbbs`：确保用于打洞的本地 socket 地址族
+/// 与 `peer_addr` 一致，避免拿 IPv6 本地地址去连 IPv4 对端导致打洞必败。
+/// 若目标没有同协议族候选或全部不可达，自动回退常规 `pick_reachable`。
+pub async fn pick_reachable_matching(target: &str, prefer_ipv4: bool) -> String {
+    if should_skip_probe(target) {
+        return target.to_owned();
+    }
+    let filter = if prefer_ipv4 {
+        AddrFilter::V4
+    } else {
+        AddrFilter::V6
+    };
+    if let Some(cached) = cache_get(target, filter) {
+        return cached.to_string();
+    }
+    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
+        Ok(it) => it.collect(),
+        Err(err) => {
+            log::debug!("pick_reachable_matching: lookup {target} failed: {err}");
+            return target.to_owned();
+        }
+    };
+    let matched: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|addr| addr.is_ipv4() == prefer_ipv4)
+        .collect();
+    if let Some((_, addr)) = probe_best_addr(&matched).await {
+        cache_put(target, filter, addr);
+        log::info!(
+            "pick_reachable_matching({:?}): {target} -> {addr} (matched {} of {})",
+            filter,
+            matched.len(),
+            addrs.len()
+        );
+        return addr.to_string();
+    }
+    pick_reachable(target).await
 }
 
 /// 并发 TCP 探测候选地址并短路择优：
@@ -182,5 +275,39 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "expected short-circuit, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn sticky_cache_roundtrip_and_clear() {
+        let target = "cache-unit-test.invalid:21116";
+        let addr_v4: SocketAddr = "192.168.5.4:21116".parse().unwrap();
+        let addr_v6: SocketAddr = "[2001:db8::1]:21116".parse().unwrap();
+
+        clear_cache();
+        assert_eq!(cache_get(target, AddrFilter::Any), None);
+
+        cache_put(target, AddrFilter::Any, addr_v6);
+        cache_put(target, AddrFilter::V4, addr_v4);
+        assert_eq!(cache_get(target, AddrFilter::Any), Some(addr_v6));
+        assert_eq!(cache_get(target, AddrFilter::V4), Some(addr_v4));
+        assert_eq!(cache_get(target, AddrFilter::V6), None);
+
+        clear_cache();
+        assert_eq!(cache_get(target, AddrFilter::Any), None);
+        assert_eq!(cache_get(target, AddrFilter::V4), None);
+    }
+
+    #[tokio::test]
+    async fn pick_reachable_matching_prefers_requested_family() {
+        clear_cache();
+        let listener_v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener_v4.local_addr().unwrap().port();
+        let target = format!("localhost:{port}");
+
+        let picked = pick_reachable_matching(&target, true).await;
+        let parsed: SocketAddr = picked.parse().unwrap();
+        assert!(parsed.is_ipv4(), "expected IPv4 match, got {picked}");
+        assert_eq!(parsed.port(), port);
+        clear_cache();
     }
 }
