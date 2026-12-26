@@ -205,7 +205,14 @@ pub async fn create_tcp_connection(
     let mut stream = stream;
     let id = server.write().unwrap().get_new_id();
     let (sk, pk) = Config::get_key_pair();
-    if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
+    // 定制：与客户端 secure_connection 同判定。普通字符串 key 下 hbbs 无签名私钥，
+    // 客户端首包是空 Message 而非 PublicKey；此时跳过签名握手，避免流错位。
+    let key_is_server_pk = crate::client::custom_key_is_server_pk(&crate::get_key(true).await);
+    if secure
+        && key_is_server_pk
+        && pk.len() == sign::PUBLICKEYBYTES
+        && sk.len() == sign::SECRETKEYBYTES
+    {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
         sk_[..].copy_from_slice(&sk);
         let sk = sign::SecretKey(sk_);
@@ -244,7 +251,7 @@ pub async fn create_tcp_connection(
                             bail!("Handshake failed: invalid public sign key length from peer");
                         }
                     } else {
-                        log::error!("Handshake failed: invalid message type");
+                        bail!("Handshake failed: invalid message type");
                     }
                 } else {
                     bail!("Handshake failed: invalid message format");
