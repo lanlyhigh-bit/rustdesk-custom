@@ -758,5 +758,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Continue", "Daŭrigi"),
         ("Browser didn't open? Use the url below to sign in.", "Ĉu la retumilo ne malfermiĝis? Uzu la suban ligilon por ensaluti."),
         ("Lock canvas", "Ŝlosi kanvason"),
+        ("Wheel Speed", ""),
+        ("Scroll Gesture", ""),
+        ("Two-Finger Scroll", ""),
+        ("Three-Finger Scroll", ""),
+        ("Scroll Speed", ""),
+        ("Two-Finger vertically", ""),
+        ("Drop here to send to desktop", ""),
+        ("Sending {} file(s) to the remote desktop", ""),
+        ("Sending to the remote desktop", ""),
     ].iter().cloned().collect();
 }

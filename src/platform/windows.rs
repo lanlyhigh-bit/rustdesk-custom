@@ -1252,6 +1252,11 @@ pub fn get_active_user_home() -> Option<PathBuf> {
 /// "the desktop" by the server lands in the invisible `...\systemprofile\Desktop`. The active
 /// session's `WTSUserName` is the one source that does describe the person at the screen.
 pub fn active_session_user_desktop_dir() -> Option<PathBuf> {
+    // 优先通过活动会话的用户 Token 调用 SHGetKnownFolderPath(FOLDERID_Desktop)，
+    // 兼容 OneDrive 桌面备份或桌面重定向到非 C 盘的情况（静态拼接 C:\Users\<user>\Desktop 会投递到看不见的旧目录）。
+    if let Some(dir) = active_session_known_desktop_dir() {
+        return Some(dir);
+    }
     extern "C" {
         fn get_active_user(path: *mut u16, n: u32, rdp: BOOL) -> u32;
     }
@@ -1270,6 +1275,34 @@ pub fn active_session_user_desktop_dir() -> Option<PathBuf> {
     }
     let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let dir = PathBuf::from(format!("{}\\Users\\{}\\Desktop", drive, username));
+    dir.is_dir().then_some(dir)
+}
+
+fn active_session_known_desktop_dir() -> Option<PathBuf> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+    };
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut std::ffi::c_void) -> i32;
+    }
+    let session_id = unsafe { get_current_session(share_rdp()) };
+    if session_id == 0xFFFF_FFFF {
+        return None;
+    }
+    let mut raw_token: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { WTSQueryUserToken(session_id, &mut raw_token) } == 0 || raw_token.is_null() {
+        return None;
+    }
+    let token = HANDLE(raw_token);
+    let result = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, Some(token)) };
+    let _ = unsafe { CloseHandle(token) };
+    let pwstr = result.ok()?;
+    let path_str = unsafe { pwstr.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    let dir = PathBuf::from(path_str?);
     dir.is_dir().then_some(dir)
 }
 

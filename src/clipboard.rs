@@ -170,6 +170,7 @@ pub fn try_empty_clipboard_files(_side: ClipboardSide, _conn_id: i32) {
 
 #[cfg(feature = "unix-file-copy-paste")]
 pub fn try_empty_clipboard_files_sync(_side: ClipboardSide, _conn_id: i32) -> ResultType<()> {
+    clipboard::platform::unix::serv_files::clear_conn_snapshot(_conn_id);
     let mut ctx = CLIPBOARD_CTX.lock().unwrap();
     if ctx.is_none() {
         match ClipboardContext::new() {

@@ -369,6 +369,14 @@ impl RendezvousMediator {
                                 Err(err) => log::warn!("rebind after route change failed: {err}"),
                             }
                             route_src = route_source(&addr);
+                            // 本机出口源地址变化（如 IPv6 临时地址轮换或前缀切换）时清空
+                            // 打洞源地址缓存并后台重探，防止继续把已废弃旧地址发给对端。
+                            crate::reset_ipv6_addr();
+                            tokio::spawn(async {
+                                if let Some(job) = crate::test_ipv6().await {
+                                    let _ = job.await;
+                                }
+                            });
                             last_register_resp = None;
                             last_register_sent = None;
                             fails = 0;
@@ -753,7 +761,7 @@ impl RendezvousMediator {
         if peer_addr_v6.port() > 0 && !relay {
             socket_addr_v6 = start_ipv6(peer_addr_v6, addr, server.clone(), meta.clone()).await;
         }
-        if (is_ipv4(&self.addr) || addr.is_ipv4()) && !relay && !config::is_disable_tcp_listen() {
+        if is_ipv4(&self.addr) && !relay && !config::is_disable_tcp_listen() {
             if let Err(err) = self
                 .handle_intranet_(
                     fla.clone(),

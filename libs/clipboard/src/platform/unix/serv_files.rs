@@ -58,6 +58,7 @@ fn fingerprint(files: &[String]) -> Vec<FileSig> {
 
 #[derive(Default, Clone)]
 struct ConnFileSnapshot {
+    seq: u64,
     file_list: Vec<Arc<Mutex<LocalFile>>>,
     first_file_index: usize,
 }
@@ -73,6 +74,7 @@ struct ClipFiles {
     // 按连接保存 FormatDataRequest 时的文件列表快照（仅克隆 Arc），避免传输大文件期间
     // 本机剪贴板变更覆盖正在拉取的文件索引。
     conn_snapshots: HashMap<i32, ConnFileSnapshot>,
+    next_snapshot_seq: u64,
 }
 
 impl ClipFiles {
@@ -122,16 +124,30 @@ impl ClipFiles {
         if self.conn_snapshots.len() >= MAX_CONN_SNAPSHOTS
             && !self.conn_snapshots.contains_key(&conn_id)
         {
-            self.conn_snapshots.clear();
+            if let Some(oldest_conn) = self
+                .conn_snapshots
+                .iter()
+                .min_by_key(|(_, snap)| snap.seq)
+                .map(|(&id, _)| id)
+            {
+                self.conn_snapshots.remove(&oldest_conn);
+            }
         }
+        self.next_snapshot_seq = self.next_snapshot_seq.wrapping_add(1);
+        let seq = self.next_snapshot_seq;
         self.conn_snapshots.insert(
             conn_id,
             ConnFileSnapshot {
+                seq,
                 file_list: self.file_list.clone(),
                 first_file_index: self.first_file_index,
             },
         );
         self.files_pdu.clone()
+    }
+
+    fn clear_conn_snapshot(&mut self, conn_id: i32) {
+        self.conn_snapshots.remove(&conn_id);
     }
 
     fn active_list(&self, conn_id: i32) -> (&[Arc<Mutex<LocalFile>>], usize) {
@@ -362,6 +378,10 @@ pub fn get_file_list_pdu_for_conn(conn_id: i32) -> Vec<u8> {
     CLIP_FILES.lock().snapshot_for_conn(conn_id)
 }
 
+pub fn clear_conn_snapshot(conn_id: i32) {
+    CLIP_FILES.lock().clear_conn_snapshot(conn_id);
+}
+
 #[cfg(test)]
 mod sig_test {
     use super::*;
@@ -543,6 +563,37 @@ mod sig_test {
             })
             .unwrap();
         assert_eq!(data, b"ok_payload");
+        clear_files();
+    }
+
+    #[test]
+    fn conn_snapshot_evicts_oldest_only_and_clears_on_disconnect() {
+        let _guard = GLOBAL_TEST_LOCK.lock();
+        let tmp = TmpDir::new("evict");
+        let file1 = tmp.join("f1.bin");
+        let file2 = tmp.join("f2.bin");
+        fs::write(&file1, b"first").unwrap();
+        fs::write(&file2, b"second").unwrap();
+
+        clear_files();
+        sync_files(&[path_str(&file1)]).unwrap();
+        for conn_id in 1..=(MAX_CONN_SNAPSHOTS as i32) {
+            assert!(!get_file_list_pdu_for_conn(conn_id).is_empty());
+        }
+        // 新连接到来时仅淘汰最老的 conn 1，不误删活跃连接 MAX_CONN_SNAPSHOTS
+        sync_files(&[path_str(&file2)]).unwrap();
+        assert!(!get_file_list_pdu_for_conn(999).is_empty());
+        {
+            let cache = CLIP_FILES.lock();
+            assert!(!cache.conn_snapshots.contains_key(&1));
+            assert!(cache
+                .conn_snapshots
+                .contains_key(&(MAX_CONN_SNAPSHOTS as i32)));
+            assert!(cache.conn_snapshots.contains_key(&999));
+        }
+
+        clear_conn_snapshot(999);
+        assert!(!CLIP_FILES.lock().conn_snapshots.contains_key(&999));
         clear_files();
     }
 }

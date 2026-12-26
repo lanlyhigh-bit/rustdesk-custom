@@ -315,13 +315,14 @@ impl Client {
         };
 
         if crate::get_ipv6_punch_enabled() {
-            // 定制：与服务端 start_ipv6 对齐，探测挪到后台不阻塞当前建链；
-            // 本次直接复用已有缓存，拿不到时由 TCP/中继兜底，避免弱网/代理下卡数秒。
-            tokio::spawn(async {
+            // 定制：纯 IPv6 环境下冷启动首连或切网后需要等探测完成拿到本机 v6 源地址，
+            // 同时限制最多等 500ms（正常本地路由选择仅 5-20ms），超时则放行让后台继续刷新缓存。
+            let probe = tokio::spawn(async {
                 if let Some(job) = crate::test_ipv6().await {
                     let _ = job.await;
                 }
             });
+            let _ = timeout(500, probe).await;
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
@@ -329,7 +330,8 @@ impl Client {
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
         if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
-            if let Ok((socket, addr)) = new_direct_udp_for(&rendezvous_server).await {
+            let udp_target = crate::net_target::pick_reachable(&rendezvous_server).await;
+            if let Ok((socket, addr)) = new_direct_udp_for(&udp_target).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
                 let socket_cloned = socket.clone();
@@ -403,7 +405,8 @@ impl Client {
         bool,
     )> {
         let mut start = Instant::now();
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        let target = crate::net_target::pick_reachable(&rendezvous_server).await;
+        let mut socket = connect_tcp(&*target, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -411,7 +414,8 @@ impl Client {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
-                socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+                let target = crate::net_target::pick_reachable(&server).await;
+                socket = connect_tcp(&*target, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
                     rendezvous_server = server;
                     break;
@@ -995,7 +999,8 @@ impl Client {
 
         for i in 1..=3 {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+            let target = crate::net_target::pick_reachable(rendezvous_server).await;
+            let mut socket = connect_tcp(&*target, CONNECT_TIMEOUT)
                 .await
                 .with_context(|| "Failed to connect to rendezvous server")?;
 
@@ -1056,8 +1061,10 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
+        let relay_target = ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4);
+        let relay_target = crate::net_target::pick_reachable(&relay_target).await;
         let mut conn = connect_tcp(
-            ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4),
+            relay_target,
             CONNECT_TIMEOUT,
         )
         .await
@@ -4351,7 +4358,8 @@ pub mod peer_online {
         let (rendezvous_server, _servers, _contained) =
             crate::get_rendezvous_server(READ_TIMEOUT).await;
         let online_server = parse_online_server(&rendezvous_server)?;
-        connect_tcp(online_server, CONNECT_TIMEOUT).await
+        let target = crate::net_target::pick_reachable(&online_server).await;
+        connect_tcp(target, CONNECT_TIMEOUT).await
     }
 
     async fn query_online_states_(

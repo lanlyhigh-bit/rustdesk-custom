@@ -10,12 +10,7 @@
 //! 只有一个候选、本身是 IP 字面量、或全部不可达时原样返回，行为与改造前一致
 //! （不新增失败模式，也不改变 relay/打洞的协议语义）。
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, time::Duration};
 
 use hbb_common::{
     config::{use_ws, Config},
@@ -27,48 +22,6 @@ use hbb_common::{
 const PROBE_TIMEOUT_MS: u64 = 300;
 /// 非全局 IPv6 先连通时，给未完成的全局 IPv6 留的宽限窗口（Happy Eyeballs）。
 const IPV6_GRACE_MS: u64 = 80;
-/// 按地址族择优解析的 DNS 超时上限，避免旁路由/弱网 DNS 抖动把打洞拖卡数秒。
-const FAMILY_LOOKUP_TIMEOUT_MS: u64 = 800;
-/// 按地址族择优结果的内存缓存 TTL（秒）。
-const FAMILY_CACHE_TTL_SECS: u64 = 60;
-
-type FamilyCacheMap = HashMap<(String, bool), (String, Instant)>;
-
-fn family_cache() -> &'static Mutex<FamilyCacheMap> {
-    static CACHE: OnceLock<Mutex<FamilyCacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_get_family(target: &str, want_ipv4: bool) -> (Option<String>, Option<String>) {
-    let guard = family_cache().lock().unwrap_or_else(|e| e.into_inner());
-    match guard.get(&(target.to_owned(), want_ipv4)) {
-        Some((addr, ts)) if ts.elapsed() < Duration::from_secs(FAMILY_CACHE_TTL_SECS) => {
-            (Some(addr.clone()), None)
-        }
-        Some((addr, _)) => (None, Some(addr.clone())),
-        None => (None, None),
-    }
-}
-
-fn cache_put_family(target: &str, want_ipv4: bool, resolved: String) {
-    let mut guard = family_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert((target.to_owned(), want_ipv4), (resolved, Instant::now()));
-}
-
-fn warm_family_cache(target: &str, addrs: &[SocketAddr]) {
-    let mut guard = family_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()) {
-        guard.insert((target.to_owned(), true), (v4.to_string(), now));
-    }
-    if let Some(v6) = addrs
-        .iter()
-        .find(|a| crate::common::is_global_ipv6(a))
-        .or_else(|| addrs.iter().find(|a| a.is_ipv6()))
-    {
-        guard.insert((target.to_owned(), false), (v6.to_string(), now));
-    }
-}
 
 /// 把 `host[:port]` 变成当前网络下可达的 `ip:port`。
 ///
@@ -87,7 +40,6 @@ pub async fn pick_reachable(target: &str) -> String {
             return target.to_owned();
         }
     };
-    warm_family_cache(target, &addrs);
     if addrs.len() <= 1 {
         return target.to_owned();
     }
@@ -108,60 +60,6 @@ pub async fn pick_reachable(target: &str) -> String {
             target.to_owned()
         }
     }
-}
-
-/// 按目标地址族（`want_ipv4`）从 `target` 的 DNS 候选中择优返回 `ip:port`。
-///
-/// 已停用（3.0.3）：手机报上来的 `peer_addr` 是它自己的局域网 IPv4，并不代表它会从
-/// IPv4 连入；强制同族会让被控端通告不可达的 IPv4 `local_addr`。仅保留供测试与后续参考。
-///
-/// 典型场景：被控端默认以 IPv6 注册到 `hbbs`，但局域网或纯 IPv4 控制端发起的
-/// `PunchHole` / `FetchLocalAddr` 携带的是 IPv4 地址。若被控端仍用 IPv6 连 `hbbs`
-/// 建打洞 socket，跨地址族打洞必败并被迫回落中继；按对端地址族选同族 `hbbs` 地址
-/// 即可拿到同族 `local_addr`，实现局域网/公网 IPv4 毫秒级直连。
-/// 若 `target` 没有匹配地址族的记录，则原样返回（不破坏纯 IPv6 环境）。
-pub async fn pick_reachable_for_family(target: &str, want_ipv4: bool) -> String {
-    if should_skip_probe(target) {
-        return target.to_owned();
-    }
-    let (fresh, stale) = cache_get_family(target, want_ipv4);
-    if let Some(hit) = fresh {
-        return hit;
-    }
-    let lookup_res = tokio::time::timeout(
-        Duration::from_millis(FAMILY_LOOKUP_TIMEOUT_MS),
-        tokio::net::lookup_host(target),
-    )
-    .await;
-    let all_addrs: Vec<SocketAddr> = match lookup_res {
-        Ok(Ok(it)) => it.collect(),
-        Ok(Err(err)) => {
-            log::debug!("pick_reachable_for_family: lookup {target} failed: {err}");
-            return stale.unwrap_or_else(|| target.to_owned());
-        }
-        Err(_) => {
-            log::debug!("pick_reachable_for_family: lookup {target} timed out");
-            return stale.unwrap_or_else(|| target.to_owned());
-        }
-    };
-    warm_family_cache(target, &all_addrs);
-    let addrs: Vec<SocketAddr> = all_addrs
-        .into_iter()
-        .filter(|a| a.is_ipv4() == want_ipv4)
-        .collect();
-    if addrs.is_empty() {
-        return stale.unwrap_or_else(|| target.to_owned());
-    }
-    let picked = if addrs.len() == 1 {
-        addrs[0].to_string()
-    } else {
-        match probe_best_addr(&addrs).await {
-            Some((_, addr)) => addr.to_string(),
-            None => addrs[0].to_string(),
-        }
-    };
-    cache_put_family(target, want_ipv4, picked.clone());
-    picked
 }
 
 /// 并发 TCP 探测候选地址并短路择优：
@@ -283,35 +181,6 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(200),
             "expected short-circuit, got {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn pick_reachable_for_family_preserves_ip_literal_and_scheme() {
-        assert_eq!(
-            pick_reachable_for_family("127.0.0.1:21116", true).await,
-            "127.0.0.1:21116"
-        );
-        assert_eq!(
-            pick_reachable_for_family("wss://example.com/ws", true).await,
-            "wss://example.com/ws"
-        );
-    }
-
-    #[tokio::test]
-    async fn pick_reachable_for_family_hits_warm_cache_without_dns() {
-        let fake_host = "cache-only-test.invalid:21116";
-        let v4: SocketAddr = "192.0.2.10:21116".parse().unwrap();
-        let v6: SocketAddr = "[2001:db8::10]:21116".parse().unwrap();
-        warm_family_cache(fake_host, &[v4, v6]);
-
-        assert_eq!(
-            pick_reachable_for_family(fake_host, true).await,
-            "192.0.2.10:21116"
-        );
-        assert_eq!(
-            pick_reachable_for_family(fake_host, false).await,
-            "[2001:db8::10]:21116"
         );
     }
 }

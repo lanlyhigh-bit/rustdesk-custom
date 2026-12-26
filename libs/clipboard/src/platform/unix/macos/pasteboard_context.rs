@@ -209,6 +209,16 @@ impl PasteboardContext {
     fn server_clip_file_(&mut self, conn_id: i32, msg: ClipboardFile) -> Result<(), CliprdrError> {
         match msg {
             ClipboardFile::FormatList { format_list } => {
+                // 先确认上一个粘贴任务已结束，再清理/统计 /tmp 占位文件，
+                // 防止超长文件传输（>5 分钟）期间被新 FormatList 误删正在写入的占位文件。
+                {
+                    let task_lock = self.paste_task.lock().unwrap();
+                    if !task_lock.is_finished() {
+                        return Err(CliprdrError::CommonError {
+                            description: "previous file paste task is not finished".to_string(),
+                        });
+                    }
+                }
                 let temp_files = Self::temp_files_count();
                 if temp_files >= 3 {
                     // The temp files should be 0 or 1 in normal case.
@@ -218,13 +228,6 @@ impl PasteboardContext {
                             "too many temp files, current: {}, limit: {}",
                             temp_files, 3
                         ),
-                    });
-                }
-
-                let task_lock = self.paste_task.lock().unwrap();
-                if !task_lock.is_finished() {
-                    return Err(CliprdrError::CommonError {
-                        description: "previous file paste task is not finished".to_string(),
                     });
                 }
                 self.handle_format_list(conn_id, format_list)?;

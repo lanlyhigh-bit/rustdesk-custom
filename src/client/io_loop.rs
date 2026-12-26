@@ -81,6 +81,8 @@ pub struct Remote<T: InvokeUiSession> {
     first_frame: bool,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
+    #[cfg(feature = "unix-file-copy-paste")]
+    clip_resp_tx: Option<mpsc::UnboundedSender<Message>>,
     data_count: Arc<AtomicUsize>,
     video_format: CodecFormat,
     elevation_requested: bool,
@@ -128,6 +130,8 @@ impl<T: InvokeUiSession> Remote<T> {
             first_frame: false,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
+            #[cfg(feature = "unix-file-copy-paste")]
+            clip_resp_tx: None,
             data_count: Arc::new(AtomicUsize::new(0)),
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
@@ -244,6 +248,15 @@ impl<T: InvokeUiSession> Remote<T> {
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 let mut rx_clip_client = rx_clip_client_holder.0.lock().await;
 
+                #[cfg(feature = "unix-file-copy-paste")]
+                let (clip_resp_tx, mut clip_resp_rx) = mpsc::unbounded_channel::<Message>();
+                #[cfg(feature = "unix-file-copy-paste")]
+                {
+                    self.clip_resp_tx = Some(clip_resp_tx);
+                }
+                #[cfg(not(feature = "unix-file-copy-paste"))]
+                let (_clip_resp_tx, mut clip_resp_rx) = mpsc::unbounded_channel::<Message>();
+
                 let mut status_timer =
                     crate::rustdesk_interval(time::interval(Duration::new(1, 0)));
                 let mut fps_instant = Instant::now();
@@ -293,6 +306,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
+                        }
+                        Some(msg) = clip_resp_rx.recv() => {
+                            allow_err!(peer.send(&msg).await);
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
@@ -2403,33 +2419,49 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(feature = "unix-file-copy-paste")]
             if crate::is_support_file_copy_paste_num(self.handler.lc.read().unwrap().version) {
                 let mut out_msgs = vec![];
+                let mut pending_clip = Some(clip);
 
                 #[cfg(target_os = "macos")]
-                if clipboard::platform::unix::macos::should_handle_msg(&clip) {
-                    if let Err(e) = ContextSend::proc(|context| -> ResultType<()> {
-                        context
-                            .server_clip_file(self.client_conn_id, clip)
-                            .map_err(|e| e.into())
-                    }) {
-                        log::error!("failed to handle cliprdr msg: {}", e);
+                if pending_clip
+                    .as_ref()
+                    .is_some_and(clipboard::platform::unix::macos::should_handle_msg)
+                {
+                    if let Some(clip) = pending_clip.take() {
+                        if let Err(e) = ContextSend::proc(|context| -> ResultType<()> {
+                            context
+                                .server_clip_file(self.client_conn_id, clip)
+                                .map_err(|e| e.into())
+                        }) {
+                            log::error!("failed to handle cliprdr msg: {}", e);
+                        }
                     }
-                } else {
-                    out_msgs = unix_file_clip::serve_clip_messages_async(
-                        ClipboardSide::Client,
-                        clip,
-                        self.client_conn_id,
-                    )
-                    .await;
                 }
 
-                #[cfg(not(target_os = "macos"))]
-                {
-                    out_msgs = unix_file_clip::serve_clip_messages_async(
-                        ClipboardSide::Client,
-                        clip,
-                        self.client_conn_id,
-                    )
-                    .await;
+                if let Some(clip) = pending_clip {
+                    if unix_file_clip::is_file_contents_request(&clip) {
+                        if let Some(tx) = self.clip_resp_tx.clone() {
+                            let conn_id = self.client_conn_id;
+                            tokio::spawn(async move {
+                                let msgs = unix_file_clip::serve_clip_messages_async(
+                                    ClipboardSide::Client,
+                                    clip,
+                                    conn_id,
+                                )
+                                .await;
+                                for msg in msgs {
+                                    if tx.send(msg).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        out_msgs = unix_file_clip::serve_clip_messages(
+                            ClipboardSide::Client,
+                            clip,
+                            self.client_conn_id,
+                        );
+                    }
                 }
 
                 for msg in out_msgs.into_iter() {

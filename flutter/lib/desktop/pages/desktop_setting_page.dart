@@ -1992,8 +1992,8 @@ class _DisplayState extends State<_Display> {
     final String groupValue = (parsed != null &&
             parsed >= kMinWheelSpeed &&
             parsed <= kMaxWheelSpeed)
-        ? raw
-        : kDefaultWheelSpeed.toString();
+        ? parsed.toStringAsFixed(2)
+        : kDefaultWheelSpeed.toStringAsFixed(2);
 
     const options = <String>[
       '0.10',

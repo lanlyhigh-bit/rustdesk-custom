@@ -66,8 +66,12 @@ impl Capturer {
                         let data = quartz::ffi::CGDataProviderCopyData(provider);
                         if !data.is_null() {
                             let ptr = quartz::ffi::CFDataGetBytePtr(data);
-                            let len = quartz::ffi::CFDataGetLength(data) as usize;
-                            if !ptr.is_null() && len >= stride * want_h {
+                            let raw_len = quartz::ffi::CFDataGetLength(data);
+                            if !ptr.is_null()
+                                && raw_len > 0
+                                && (raw_len as usize) >= stride * want_h
+                            {
+                                let len = raw_len as usize;
                                 let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
                                 if let Ok(mut g) = frame.lock() {
                                     *g = Some(quartz::Frame::from_raw_bgra(bytes, stride));

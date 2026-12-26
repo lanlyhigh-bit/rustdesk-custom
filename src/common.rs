@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    net::{SocketAddr, ToSocketAddrs},
+    net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
     task::Poll,
 };
@@ -2502,10 +2502,10 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
             }
         }
     }
-    let addr = STUNS_V6[0]
-        .to_socket_addrs()?
-        .filter(|x| x.is_ipv6())
-        .next()
+    let addr = timeout(2_000, tokio::net::lookup_host(STUNS_V6[0]))
+        .await
+        .map_err(|_| anyhow!("Timed out resolving STUN ipv6 server: {}", STUNS_V6[0]))??
+        .find(|x| x.is_ipv6())
         .ok_or_else(|| {
             anyhow!(
                 "Failed to resolve STUN ipv6 server address: {}",
@@ -2514,6 +2514,14 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
         })?;
     socket.connect(addr).await?;
     Ok(socket.local_addr()?)
+}
+
+/// 清空已缓存的本机 IPv6 打洞源地址与探测节流时间（路由/临时地址变化时立即重探）。
+pub fn reset_ipv6_addr() {
+    let mut guard = PUBLIC_IPV6_ADDR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = (None, None);
 }
 
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {

@@ -433,6 +433,11 @@ pub mod unix_file_clip {
         vec![]
     }
 
+    #[inline]
+    pub fn is_file_contents_request(clip: &ClipboardFile) -> bool {
+        matches!(clip, ClipboardFile::FileContentsRequest { .. })
+    }
+
     /// 异步封装：将可能发生阻塞 I/O（尤其是 macOS 受 TCC 保护目录的 `open()` 挂起）的
     /// `FileContentsRequest` 放到 `spawn_blocking` 并施加超时保护，避免拖死连接循环或耗尽 Tokio worker。
     pub async fn serve_clip_messages_async(

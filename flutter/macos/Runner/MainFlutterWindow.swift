@@ -112,6 +112,7 @@ final class RustDeskWindowDropTarget: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         var urls = [String]()
+        let urlsLock = NSLock()
 
         let searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [
             .urlReadingFileURLsOnly: true,
@@ -134,18 +135,25 @@ final class RustDeskWindowDropTarget: NSView {
                     if let error = error {
                         debugPrint("error: \(error)")
                     } else {
+                        urlsLock.lock()
                         urls.append(fileURL.path)
+                        urlsLock.unlock()
                     }
                     group.leave()
                 }
             case let fileURL as URL:
+                urlsLock.lock()
                 urls.append(fileURL.path)
+                urlsLock.unlock()
             default: break
             }
         }
 
         group.notify(queue: .main) {
-            self.channel.invokeMethod("performOperation", arguments: urls)
+            urlsLock.lock()
+            let collected = urls
+            urlsLock.unlock()
+            self.channel.invokeMethod("performOperation", arguments: collected)
         }
         return true
     }

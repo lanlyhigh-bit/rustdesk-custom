@@ -1116,6 +1116,22 @@ impl Connection {
                                 continue;
                             }
                         }
+                        #[cfg(feature = "unix-file-copy-paste")]
+                        Some(message::Union::Cliprdr(cliprdr)) => {
+                            if let Some(cliprdr::Union::Files(files)) = cliprdr.union.as_ref() {
+                                conn.post_file_audit(
+                                    FileAuditType::RemoteSend,
+                                    "",
+                                    files
+                                        .files
+                                        .iter()
+                                        .map(|f| (f.name.clone(), f.size as i64))
+                                        .collect::<Vec<(String, i64)>>(),
+                                    json!({}),
+                                );
+                                continue;
+                            }
+                        }
                         _ => {}
                     }
 
@@ -3366,36 +3382,56 @@ impl Connection {
                         #[cfg(feature = "unix-file-copy-paste")]
                         if crate::is_support_file_copy_paste(&self.lr.version) {
                             let mut out_msgs = vec![];
+                            let mut pending_clip = Some(clip);
 
                             #[cfg(target_os = "macos")]
-                            if clipboard::platform::unix::macos::should_handle_msg(&clip) {
-                                if let Err(e) = clipboard::ContextSend::make_sure_enabled() {
-                                    log::error!("failed to restart clipboard context: {}", e);
-                                } else {
-                                    let _ =
-                                        clipboard::ContextSend::proc(|context| -> ResultType<()> {
-                                            context
-                                                .server_clip_file(self.inner.id(), clip)
-                                                .map_err(|e| e.into())
-                                        });
+                            if pending_clip
+                                .as_ref()
+                                .is_some_and(clipboard::platform::unix::macos::should_handle_msg)
+                            {
+                                if let Some(clip) = pending_clip.take() {
+                                    if let Err(e) = clipboard::ContextSend::make_sure_enabled() {
+                                        log::error!("failed to restart clipboard context: {}", e);
+                                    } else {
+                                        let _ = clipboard::ContextSend::proc(
+                                            |context| -> ResultType<()> {
+                                                context
+                                                    .server_clip_file(self.inner.id(), clip)
+                                                    .map_err(|e| e.into())
+                                            },
+                                        );
+                                    }
                                 }
-                            } else {
-                                out_msgs = unix_file_clip::serve_clip_messages_async(
-                                    ClipboardSide::Host,
-                                    clip,
-                                    self.inner.id(),
-                                )
-                                .await;
                             }
 
-                            #[cfg(not(target_os = "macos"))]
-                            {
-                                out_msgs = unix_file_clip::serve_clip_messages_async(
-                                    ClipboardSide::Host,
-                                    clip,
-                                    self.inner.id(),
-                                )
-                                .await;
+                            if let Some(clip) = pending_clip {
+                                if unix_file_clip::is_file_contents_request(&clip) {
+                                    // 文件内容读取放到独立后台任务并通过连接发送通道回传，
+                                    // 避免慢盘或 macOS TCC 挂起在主 select! 循环里冻结视频与键鼠。
+                                    if let Some(tx) = self.inner.tx.clone() {
+                                        let conn_id = self.inner.id();
+                                        tokio::spawn(async move {
+                                            let msgs = unix_file_clip::serve_clip_messages_async(
+                                                ClipboardSide::Host,
+                                                clip,
+                                                conn_id,
+                                            )
+                                            .await;
+                                            for msg in msgs {
+                                                if tx.send((Instant::now(), Arc::new(msg))).is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    out_msgs = unix_file_clip::serve_clip_messages(
+                                        ClipboardSide::Host,
+                                        clip,
+                                        self.inner.id(),
+                                    );
+                                }
                             }
 
                             for msg in out_msgs.into_iter() {
