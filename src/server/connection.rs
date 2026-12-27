@@ -1054,6 +1054,31 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    // 定制（3.0.10）：4K 视频帧较大，发送前先抢发 rx 中排队的光标位置消息，
+                    // 避免光标被视频帧堵在同一条 TCP 流后面；非光标消息按原顺序放回。
+                    let mut requeue = Vec::new();
+                    let mut cursor_send_failed = false;
+                    while let Ok(item) = rx.try_recv() {
+                        if matches!(item.1.union, Some(message::Union::CursorPosition(_))) {
+                            if let Err(err) = conn.stream.send(&item.1 as &Message).await {
+                                conn.on_close(&err.to_string(), false).await;
+                                cursor_send_failed = true;
+                                break;
+                            }
+                        } else {
+                            requeue.push(item);
+                        }
+                    }
+                    if !cursor_send_failed {
+                        for item in requeue {
+                            if let Some(tx) = conn.inner.tx.as_ref() {
+                                let _ = tx.send(item);
+                            }
+                        }
+                    }
+                    if cursor_send_failed {
+                        break;
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
