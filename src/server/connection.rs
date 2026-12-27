@@ -1054,29 +1054,37 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
-                    // 定制（3.0.10）：4K 视频帧较大，发送前先抢发 rx 中排队的光标位置消息，
-                    // 避免光标被视频帧堵在同一条 TCP 流后面；非光标消息按原顺序放回。
+                    // 定制（3.0.11）：4K 视频帧较大，发送前先抢发 rx 中排队的输入消息，
+                    // 否则鼠标/键盘会排在视频帧之后，延迟等于一帧 4K 的传输时间。
+                    // 只抢发 Mouse/Key：这两类在下面的 rx 分支没有特殊处理，可安全提前发送，
+                    // 且彼此顺序即 FIFO 不会乱。其余消息（含 CursorPosition）仍走正常路径，
+                    // 避免 3.0.10 那样跳过 CursorPosition 的 retina 转换（多屏光标位置会错）。
                     let mut requeue = Vec::new();
-                    let mut cursor_send_failed = false;
+                    let mut input_send_failed = false;
                     while let Ok(item) = rx.try_recv() {
-                        if matches!(item.1.union, Some(message::Union::CursorPosition(_))) {
+                        let is_input = matches!(
+                            item.1.union,
+                            Some(message::Union::MouseEvent(_))
+                                | Some(message::Union::KeyEvent(_))
+                        );
+                        if is_input {
                             if let Err(err) = conn.stream.send(&item.1 as &Message).await {
                                 conn.on_close(&err.to_string(), false).await;
-                                cursor_send_failed = true;
+                                input_send_failed = true;
                                 break;
                             }
                         } else {
                             requeue.push(item);
                         }
                     }
-                    if !cursor_send_failed {
+                    if !input_send_failed {
                         for item in requeue {
                             if let Some(tx) = conn.inner.tx.as_ref() {
                                 let _ = tx.send(item);
                             }
                         }
                     }
-                    if cursor_send_failed {
+                    if input_send_failed {
                         break;
                     }
                     if !conn.video_ack_required {

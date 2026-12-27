@@ -2390,22 +2390,34 @@ pub fn is_udp_disabled() -> bool {
 
 // this crate https://github.com/yoshd/stun-client supports nat type
 async fn stun_ipv6_test(stun_server: &str) -> ResultType<(SocketAddr, String)> {
-    use std::net::ToSocketAddrs;
     use stunclient::StunClient;
     let local_addr = SocketAddr::from(([0u16; 8], 0)); // [::]:0
     let socket = UdpSocket::bind(&local_addr).await?;
-    let Some(stun_addr) = stun_server
-        .to_socket_addrs()?
-        .filter(|x| x.is_ipv6())
-        .next()
-    else {
+    // 定制（3.0.11）：原来用同步 to_socket_addrs 解析 STUN 域名，既阻塞 runtime
+    // 工作线程，又在国内 DNS 环境下等满超时（stun.l.google.com 解析不出 AAAA）。
+    // 改用带 300ms 预算的异步解析与查询，超时即放弃该 STUN 服务器。
+    let resolved = timeout(STUN_PROBE_TIMEOUT_MS, tokio::net::lookup_host(stun_server))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "Timed out resolving STUN ipv6 server address: {}",
+                stun_server
+            )
+        })?
+        .ok();
+    let Some(stun_addr) = resolved.and_then(|mut it| it.find(|x| x.is_ipv6())) else {
         bail!(
             "Failed to resolve STUN ipv6 server address: {}",
             stun_server
         );
     };
     let client = StunClient::new(stun_addr);
-    let addr = client.query_external_address_async(&socket).await?;
+    let addr = timeout(
+        STUN_PROBE_TIMEOUT_MS,
+        client.query_external_address_async(&socket),
+    )
+    .await
+    .map_err(|_| anyhow!("STUN query timed out: {}", stun_server))??;
     Ok(if addr.ip().is_ipv6() {
         (addr, stun_server.to_owned())
     } else {
@@ -2448,6 +2460,10 @@ static STUNS_V6: [&str; 3] = [
     "stun.cloudflare.com:3478",
     "stun.nextcloud.com:3478",
 ];
+
+// 定制（3.0.11）：STUN 探测与 TCP 探测同预算（net_target::PROBE_TIMEOUT_MS = 300ms）。
+// 国内 DNS 环境下 stun.l.google.com 解析不出 AAAA，原来的 2s 超时会让冷启动多等两秒。
+const STUN_PROBE_TIMEOUT_MS: u64 = 300;
 
 pub async fn test_nat_ipv4() -> ResultType<(SocketAddr, String)> {
     use hbb_common::futures::future::{select_ok, FutureExt};
@@ -2513,7 +2529,7 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
             }
         }
     }
-    let addr = timeout(2_000, tokio::net::lookup_host(STUNS_V6[0]))
+    let addr = timeout(STUN_PROBE_TIMEOUT_MS, tokio::net::lookup_host(STUNS_V6[0]))
         .await
         .map_err(|_| anyhow!("Timed out resolving STUN ipv6 server: {}", STUNS_V6[0]))??
         .find(|x| x.is_ipv6())
