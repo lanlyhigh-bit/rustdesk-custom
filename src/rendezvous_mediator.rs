@@ -289,6 +289,8 @@ impl RendezvousMediator {
         let mut old_latency = 0;
         let mut ema_latency = 0;
         let mut route_src = route_source(&addr);
+        // 连续两次采样均为同一个新源地址时才触发重绑，过滤 macOS DHCPv6 与 SLAAC 临时地址间的瞬时抖动。
+        let mut pending_route_src: Option<Option<std::net::IpAddr>> = None;
         let mut last_route_check = Instant::now();
         loop {
             let mut update_latency = || {
@@ -356,7 +358,10 @@ impl RendezvousMediator {
                     if last_route_check.elapsed() >= ROUTE_CHECK_INTERVAL {
                         last_route_check = Instant::now();
                         let src = route_source(&addr);
-                        if src != route_src {
+                        if src == route_src {
+                            pending_route_src = None;
+                        } else if pending_route_src == Some(src) {
+                            pending_route_src = None;
                             log::info!("route to {} changed: {:?} -> {:?}, rebind", rz.host, route_src, src);
                             crate::net_target::clear_cache();
                             let rebind_target = crate::net_target::pick_reachable(&rz.host).await;
@@ -382,6 +387,8 @@ impl RendezvousMediator {
                             last_register_sent = None;
                             fails = 0;
                             reg_timeout = MIN_REG_TIMEOUT;
+                        } else {
+                            pending_route_src = Some(src);
                         }
                     }
                     // 定制 B：request_pk 后补发 RegisterPk，直到 OK（见 PK_RETRY_MAX）。

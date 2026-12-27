@@ -545,12 +545,6 @@ impl Client {
                                     udp.0 = Some(s);
                                 }
                             }
-                            // 定制（2026-10-28）：上游这里先 take 再按条件放回，条件
-                            // 不满足（hbbs 未填 socket_addr_v6）时 socket 就被永久丢弃，
-                            // 导致 Self::connect 里那条 "IPv6" 打洞分支根本不会创建，
-                            // 只剩 TCP 直连，超时后必然回落中继。这里始终保留 socket，
-                            // 并在缺 v6 字段时用 peer_addr 兜底。
-                            let s = ipv6.0.take();
                             let mut v6_target: Option<SocketAddr> = None;
                             if !ph.socket_addr_v6.is_empty() {
                                 let addr = AddrMangle::decode(&ph.socket_addr_v6);
@@ -558,18 +552,28 @@ impl Client {
                                     v6_target = Some(addr);
                                 }
                             }
-                            if v6_target.is_none() && peer_addr.is_ipv6() && peer_addr.port() > 0 {
+                            // 仅在 UDP 打洞分支允许用 peer_addr 兜底（TCP 分支的 peer_addr
+                            // 是对端 TCP 监听端口，并无 UDP KCP 监听）；且仅在 connect 成功后
+                            // 保留 socket，防止未连接的 UDP socket 流入 udp_nat_connect。
+                            if v6_target.is_none()
+                                && ph.is_udp
+                                && peer_addr.is_ipv6()
+                                && peer_addr.port() > 0
+                            {
                                 v6_target = Some(peer_addr);
                             }
-                            if let (Some(sock), Some(addr)) = (s.as_ref(), v6_target) {
-                                allow_err!(sock.connect(addr).await);
+                            if let (Some(sock), Some(addr)) = (ipv6.0.take(), v6_target) {
+                                if let Err(err) = sock.connect(addr).await {
+                                    log::debug!("IPv6 punch socket connect {addr} failed: {err}");
+                                } else {
+                                    ipv6.0 = Some(sock);
+                                }
                             }
                             log::debug!(
                                 "IPv6 punch socket kept: {}, target: {:?}",
-                                s.is_some(),
+                                ipv6.0.is_some(),
                                 v6_target
                             );
-                            ipv6.0 = s;
                             log::info!("{} Hole Punched {} = {}", punch_type, peer, peer_addr);
                             break;
                         }
@@ -763,11 +767,11 @@ impl Client {
         }
         // Run all connection attempts concurrently, return the first successful one
         let mut direct_fut = select_ok(connect_futures);
-        // 定制（2026-11-24）：直连先跑 RELAY_HEAD_START_MS，还没通就并发申请中继，谁先通用谁。
-        // 实测直连成功都是个位数毫秒（7.2ms / 8.5ms），300ms 的先手足以让能直连的情况
-        // 不白白起一条中继；直连不通时省掉原来 1.5–2s 的空等。直连赢了就取消中继任务，
-        // 中继赢了直连的尝试随 direct_fut 一起丢弃。
-        const RELAY_HEAD_START_MS: u64 = 300;
+        // 定制（2026-11-24 / 2026-12-27）：直连先跑 RELAY_HEAD_START_MS，还没通就并发
+        // 申请中继，谁先通用谁。自建 hbbr 在本地局域网时 RTT 仅 ~3ms，300ms 过短会把
+        // 正常的公网 IPv6 直连（含对端唤醒/握手约 350–800ms）抢杀成中继；放宽到 800ms，
+        // 既保护公网 P2P 直连，直连不通时仍比 2s 超时省掉 1.2s 空等。
+        const RELAY_HEAD_START_MS: u64 = 800;
         let race_relay = !relay_server.is_empty()
             && !interface.is_force_relay()
             && !is_local

@@ -638,11 +638,18 @@ async fn test_nat_type_() -> ResultType<bool> {
     });
     let mut port1 = 0;
     let mut port2 = 0;
-    let mut local_addr = None;
+    let mut local_addr: Option<SocketAddr> = None;
     for i in 0..2 {
         let server = if i == 0 { &*server1 } else { &*server2 };
+        let target = if i == 0 {
+            crate::net_target::pick_reachable(server).await
+        } else if let Some(local) = local_addr {
+            crate::net_target::pick_reachable_matching(server, local.is_ipv4()).await
+        } else {
+            crate::net_target::pick_reachable(server).await
+        };
         let mut socket =
-            socket_client::connect_tcp_local(server, local_addr, CONNECT_TIMEOUT).await?;
+            socket_client::connect_tcp_local(target, local_addr, CONNECT_TIMEOUT).await?;
         if i == 0 {
             // reuse the local addr is required for nat test
             local_addr = Some(socket.local_addr());
@@ -1227,9 +1234,13 @@ async fn tcp_proxy_request(
 
     let overall_timeout = CONNECT_TIMEOUT + READ_TIMEOUT;
     timeout(overall_timeout, async {
-        let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
+        let target = crate::net_target::pick_reachable(&tcp_addr).await;
+        let mut conn = socket_client::connect_tcp(&*target, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        // 与 client / rendezvous_mediator / server 同判定：普通字符串 key 下 hbbs 无签名私钥。
+        if crate::client::custom_key_is_server_pk(&key) {
+            secure_tcp_silent(&mut conn, &key).await?;
+        }
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
