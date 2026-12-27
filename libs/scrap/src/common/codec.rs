@@ -8,7 +8,10 @@ use std::{
 #[cfg(feature = "hwcodec")]
 use crate::hwcodec::*;
 #[cfg(feature = "mediacodec")]
-use crate::mediacodec::{MediaCodecDecoder, H264_DECODER_SUPPORT, H265_DECODER_SUPPORT};
+use crate::mediacodec::{
+    MediaCodecDecoder, H264_DECODER_PENDING, H264_DECODER_SUPPORT, H265_DECODER_PENDING,
+    H265_DECODER_SUPPORT,
+};
 #[cfg(feature = "vram")]
 use crate::vram::*;
 use crate::{
@@ -113,9 +116,9 @@ pub struct Decoder {
     #[cfg(feature = "vram")]
     h265_vram: Option<VRamDecoder>,
     #[cfg(feature = "mediacodec")]
-    h264_media_codec: MediaCodecDecoder,
+    h264_media_codec: Option<MediaCodecDecoder>,
     #[cfg(feature = "mediacodec")]
-    h265_media_codec: MediaCodecDecoder,
+    h265_media_codec: Option<MediaCodecDecoder>,
     format: CodecFormat,
     valid: bool,
     #[cfg(feature = "hwcodec")]
@@ -476,18 +479,19 @@ impl Decoder {
         }
         #[cfg(feature = "mediacodec")]
         if enable_hwcodec_option() {
-            decoding.ability_h264 =
-                if H264_DECODER_SUPPORT.load(std::sync::atomic::Ordering::SeqCst) {
-                    1
-                } else {
-                    0
-                };
-            decoding.ability_h265 =
-                if H265_DECODER_SUPPORT.load(std::sync::atomic::Ordering::SeqCst) {
-                    1
-                } else {
-                    0
-                };
+            // 定制（3.0.12）：探测在后台线程进行，尚未完成时不能把能力清零，
+            // 否则会误报「不支持解码」让服务端降级到更差的格式。
+            // 只有在明确探测到「不支持」时才覆盖。
+            if H264_DECODER_SUPPORT.load(std::sync::atomic::Ordering::SeqCst) {
+                decoding.ability_h264 = 1;
+            } else if !H264_DECODER_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+                decoding.ability_h264 = 0;
+            }
+            if H265_DECODER_SUPPORT.load(std::sync::atomic::Ordering::SeqCst) {
+                decoding.ability_h265 = 1;
+            } else if !H265_DECODER_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+                decoding.ability_h265 = 0;
+            }
         }
         for unsupported in mark_unsupported {
             match unsupported {
@@ -548,14 +552,9 @@ impl Decoder {
                     }
                     valid = h264_vram.is_some();
                 }
-                #[cfg(feature = "hwcodec")]
-                if !valid {
-                    match HwRamDecoder::new(format) {
-                        Ok(v) => h264_ram = Some(v),
-                        Err(e) => log::error!("create H264 ram decoder failed: {}", e),
-                    }
-                    valid = h264_ram.is_some();
-                }
+                // 定制（3.0.12）：MediaCodec 硬解优先于 ffmpeg 软解。Android 上软解 4K H265
+                // 必然跟不上（接收窗口归零 → 发送阻塞 → 12s 超时断连），
+                // 原顺序里硬解排在软解之后，而软解总是能成功，硬解永远轮不到。
                 #[cfg(feature = "mediacodec")]
                 if !valid && enable_hwcodec_option() {
                     h264_media_codec = MediaCodecDecoder::new(format);
@@ -563,6 +562,14 @@ impl Decoder {
                         log::error!("create H264 media codec decoder failed");
                     }
                     valid = h264_media_codec.is_some();
+                }
+                #[cfg(feature = "hwcodec")]
+                if !valid {
+                    match HwRamDecoder::new(format) {
+                        Ok(v) => h264_ram = Some(v),
+                        Err(e) => log::error!("create H264 ram decoder failed: {}", e),
+                    }
+                    valid = h264_ram.is_some();
                 }
             }
             CodecFormat::H265 => {
@@ -574,14 +581,6 @@ impl Decoder {
                     }
                     valid = h265_vram.is_some();
                 }
-                #[cfg(feature = "hwcodec")]
-                if !valid {
-                    match HwRamDecoder::new(format) {
-                        Ok(v) => h265_ram = Some(v),
-                        Err(e) => log::error!("create H265 ram decoder failed: {}", e),
-                    }
-                    valid = h265_ram.is_some();
-                }
                 #[cfg(feature = "mediacodec")]
                 if !valid && enable_hwcodec_option() {
                     h265_media_codec = MediaCodecDecoder::new(format);
@@ -589,6 +588,14 @@ impl Decoder {
                         log::error!("create H265 media codec decoder failed");
                     }
                     valid = h265_media_codec.is_some();
+                }
+                #[cfg(feature = "hwcodec")]
+                if !valid {
+                    match HwRamDecoder::new(format) {
+                        Ok(v) => h265_ram = Some(v),
+                        Err(e) => log::error!("create H265 ram decoder failed: {}", e),
+                    }
+                    valid = h265_ram.is_some();
                 }
             }
             CodecFormat::Unknown => {
@@ -662,7 +669,7 @@ impl Decoder {
                     bail!("av1 decoder not available");
                 }
             }
-            #[cfg(any(feature = "hwcodec", feature = "vram"))]
+            #[cfg(any(feature = "hwcodec", feature = "vram", feature = "mediacodec"))]
             video_frame::Union::H264s(h264s) => {
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
@@ -670,13 +677,18 @@ impl Decoder {
                     *_pixelbuffer = false;
                     return Decoder::handle_vram_video_frame(decoder, h264s, _texture);
                 }
+                // 定制（3.0.12）：MediaCodec 硬解优先（Android 软解 4K H265 跟不上）。
+                #[cfg(feature = "mediacodec")]
+                if let Some(decoder) = &mut self.h264_media_codec {
+                    return Decoder::handle_mediacodec_video_frame(decoder, h264s, rgb);
+                }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
                     return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
                 }
                 Err(anyhow!("don't support h264!"))
             }
-            #[cfg(any(feature = "hwcodec", feature = "vram"))]
+            #[cfg(any(feature = "hwcodec", feature = "vram", feature = "mediacodec"))]
             video_frame::Union::H265s(h265s) => {
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
@@ -684,29 +696,15 @@ impl Decoder {
                     *_pixelbuffer = false;
                     return Decoder::handle_vram_video_frame(decoder, h265s, _texture);
                 }
+                #[cfg(feature = "mediacodec")]
+                if let Some(decoder) = &mut self.h265_media_codec {
+                    return Decoder::handle_mediacodec_video_frame(decoder, h265s, rgb);
+                }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
                     return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
                 }
                 Err(anyhow!("don't support h265!"))
-            }
-            #[cfg(feature = "mediacodec")]
-            video_frame::Union::H264s(h264s) => {
-                *chroma = Some(Chroma::I420);
-                if let Some(decoder) = &mut self.h264_media_codec {
-                    Decoder::handle_mediacodec_video_frame(decoder, h264s, rgb)
-                } else {
-                    Err(anyhow!("don't support h264!"))
-                }
-            }
-            #[cfg(feature = "mediacodec")]
-            video_frame::Union::H265s(h265s) => {
-                *chroma = Some(Chroma::I420);
-                if let Some(decoder) = &mut self.h265_media_codec {
-                    Decoder::handle_mediacodec_video_frame(decoder, h265s, rgb)
-                } else {
-                    Err(anyhow!("don't support h265!"))
-                }
             }
             _ => Err(anyhow!("unsupported video frame type!")),
         }
@@ -813,11 +811,21 @@ impl Decoder {
         frames: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
     ) -> ResultType<bool> {
-        let mut ret = false;
-        for h264 in frames.frames.iter() {
-            return decoder.decode(&h264.data, rgb);
+        // 定制（3.0.12）：一包可能含多帧，逐帧送入解码器。
+        // 原实现只解第一帧就 return，其余帧被丢弃，
+        // 高帧率下会明显掉帧、延迟累积。
+        let mut decoded = false;
+        for frame in frames.frames.iter() {
+            match decoder.decode(&frame.data, rgb) {
+                Ok(true) => decoded = true,
+                Ok(false) => {}
+                Err(e) => {
+                    log::error!("MediaCodec decode failed: {}", e);
+                    break;
+                }
+            }
         }
-        return Ok(false);
+        Ok(decoded)
     }
 
     fn preference(id: Option<&str>) -> (PreferCodec, Chroma) {
