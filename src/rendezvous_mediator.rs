@@ -897,13 +897,18 @@ impl RendezvousMediator {
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
         let mut socket = {
-            let target =
-                crate::net_target::pick_reachable_matching(&self.host, peer_addr.is_ipv4()).await;
+            // 定制（3.0.8）：保持与主信令一致的选址（全局 IPv6 优先），不强行按对端 IPv4 切回
+            // 局域网 IPv4 打洞，避免同频双跳 Wi-Fi 直连触发 12s 视频发送超时；外网双端 IPv6
+            // 仍正常 P2P 直连，局域网异族对端则由控制端 0ms 识别后秒切有线飞牛 NAS 中继。
+            let target = crate::net_target::pick_reachable(&self.host).await;
             let socket = connect_tcp(target, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
             // key important here for punch hole to tell my gateway incoming peer is safe.
             // it can not be async here, because local_addr can not be reused, we must close the connection before use it again.
-            allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
+            // 地址族不同时跳过无效的跨族打洞（避免触发 nip.io DNS 探测拖慢回包）。
+            if local_addr.is_ipv4() == peer_addr.is_ipv4() {
+                allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
+            }
             socket
         };
         let mut msg_out = Message::new();
@@ -923,8 +928,7 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let target =
-            crate::net_target::pick_reachable_matching(&self.host, peer_addr.is_ipv4()).await;
+        let target = crate::net_target::pick_reachable(&self.host).await;
         let (socket, addr) = new_direct_udp_for(&target).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
