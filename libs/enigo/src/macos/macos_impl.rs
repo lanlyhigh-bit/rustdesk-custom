@@ -111,6 +111,7 @@ pub struct Enigo {
     event_source: Option<CGEventSource>,
     double_click_interval: u32,
     last_click_time: Option<std::time::Instant>,
+    last_trackpad_scroll: Option<std::time::Instant>,
     multiple_click: i64,
     ignore_flags: bool,
     flags: CGEventFlags,
@@ -192,6 +193,7 @@ impl Default for Enigo {
             double_click_interval,
             multiple_click: 1,
             last_click_time: None,
+            last_trackpad_scroll: None,
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
             char_to_vkey_map: Default::default(),
@@ -720,14 +722,28 @@ impl Enigo {
             return;
         }
         if let Some(src) = self.event_source.as_ref() {
-            // 像素级触控板滚动单次投递完整位移，并显式写入连续像素字段，
-            // 绕过 macOS 按事件间隔触发的非线性滚轮加速度曲线，实现 1:1 线性滚动。
+            // 像素级触控板滚动单次投递完整位移，并显式写入连续像素与触控板相位字段，
+            // 激活 macOS 原生平滑滚动管线并绕过非连续滚轮加速度曲线。
             if is_track_pad {
                 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
                 const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS1: u32 = 93;
                 const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS2: u32 = 94;
                 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1: u32 = 96;
                 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2: u32 = 97;
+                const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
+                const K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
+                const K_CG_SCROLL_PHASE_BEGAN: i64 = 1;
+                const K_CG_SCROLL_PHASE_CHANGED: i64 = 2;
+
+                let now = std::time::Instant::now();
+                let phase = match self.last_trackpad_scroll {
+                    Some(prev) if now.duration_since(prev).as_millis() <= 150 => {
+                        K_CG_SCROLL_PHASE_CHANGED
+                    }
+                    _ => K_CG_SCROLL_PHASE_BEGAN,
+                };
+                self.last_trackpad_scroll = Some(now);
+
                 let delta = length.saturating_neg();
                 let delta64 = delta as i64;
                 let fixed64 = delta64 << 16;
@@ -741,6 +757,16 @@ impl Enigo {
                         mouse_ev,
                         K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
                         1,
+                    );
+                    CGEventSetIntegerValueField(
+                        mouse_ev,
+                        K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+                        phase,
+                    );
+                    CGEventSetIntegerValueField(
+                        mouse_ev,
+                        K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+                        0,
                     );
                     if is_horizontal {
                         CGEventSetIntegerValueField(

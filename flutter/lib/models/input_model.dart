@@ -1210,10 +1210,10 @@ class InputModel {
   // 抬手惯性按相同周期等比调整衰减系数（0.947^2 = 0.897），保持原有滑行距离与时长。
   static const double _kTwoFingerScrollScale = 0.25;
   static const int _kGestureScrollFlushIntervalMs = 16;
-  static const double _kGestureFlingMinVelocity = 400.0;
+  static const double _kGestureFlingMinVelocity = 380.0;
   static const double _kGestureFlingMaxVelocity = 2200.0;
-  static const double _kGestureFlingStopVelocity = 80.0;
-  static const double _kGestureFlingDecay = 0.82;
+  static const double _kGestureFlingStopVelocity = 70.0;
+  static const double _kGestureFlingDecay = 0.84;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
   int _gestureScrollIdleTicks = 0;
@@ -1221,6 +1221,7 @@ class InputModel {
   Timer? _gestureScrollFlingTimer;
   double _gestureScrollFlingVelocity = 0.0;
   bool _gestureScrollFlingTwoFinger = true;
+  int _lastGestureFlingUs = 0;
 
   void resetGestureScroll() {
     _gestureScrollFlushTimer?.cancel();
@@ -1233,6 +1234,7 @@ class InputModel {
     _gestureScrollFlingTimer?.cancel();
     _gestureScrollFlingTimer = null;
     _gestureScrollFlingVelocity = 0.0;
+    _lastGestureFlingUs = 0;
   }
 
   void disposeGestureScroll() {
@@ -1281,7 +1283,7 @@ class InputModel {
     }
   }
 
-  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在不同分辨率与横竖屏下保持柔和线性跟手。
+  /// 计算当前画布缩放与远端显示缩放比，让双指拖动阶段贴近跟手，再配合短促惯性防飞屏。
   double _twoFingerVisualGain(String? platform) {
     final ffi = parent.target;
     final rawCanvasScale = ffi?.canvasModel.scale ?? 1.0;
@@ -1289,10 +1291,10 @@ class InputModel {
     if (platform == kPeerPlatformMacOS) {
       final pi = ffi?.ffiModel.pi;
       final peerScale = pi != null ? pi.scaleOfDisplay(pi.currentDisplay) : 1.0;
-      // 柔和阅读节奏：抑制高倍率放大导致的飞屏漏看内容，上限收敛到 1.5
-      return (0.55 / (canvasScale * peerScale)).clamp(0.45, 1.5);
+      // 兼顾 1080p 横竖屏跟手度与精读可控性（上限 2.3，配合默认 scrollSpeed=0.75 约 1.72 px/dp）
+      return (0.85 / (canvasScale * peerScale)).clamp(0.6, 2.3);
     }
-    return (1.4 / canvasScale).clamp(1.4, 8.0);
+    return (1.8 / canvasScale).clamp(1.8, 11.0);
   }
 
   void _accumulateGestureScrollDelta(double fingerDy, {bool twoFinger = false}) {
@@ -1322,12 +1324,15 @@ class InputModel {
   void gestureScroll(double fingerDy, {bool twoFinger = false}) {
     if (isViewOnly || isViewCamera) return;
     _accumulateGestureScrollDelta(fingerDy, twoFinger: twoFinger);
-    // 严格固定 16ms 周期均匀 flush，消除 120Hz 触控与不定长定时混搭导致的 1x/2x 发包锯齿
     _gestureScrollIdleTicks = 0;
-    _gestureScrollFlushTimer ??= Timer.periodic(
-      const Duration(milliseconds: _kGestureScrollFlushIntervalMs),
-      _onGestureScrollTick,
-    );
+    if (_gestureScrollFlushTimer == null) {
+      // 起手首包立即发出（消除 Timer.periodic 首次 16ms 空等），后续按严格 16ms 周期均匀 flush
+      _flushGestureScroll(cancelTimer: false);
+      _gestureScrollFlushTimer = Timer.periodic(
+        const Duration(milliseconds: _kGestureScrollFlushIntervalMs),
+        _onGestureScrollTick,
+      );
+    }
   }
 
   void endGestureScroll(double velocityY, {bool twoFinger = false}) {
@@ -1340,6 +1345,7 @@ class InputModel {
       _kGestureFlingMaxVelocity,
     );
     _gestureScrollFlingTwoFinger = twoFinger;
+    _lastGestureFlingUs = DateTime.now().microsecondsSinceEpoch;
     _gestureScrollFlingTimer = Timer.periodic(
       const Duration(milliseconds: _kGestureScrollFlushIntervalMs),
       (_) {
@@ -1347,11 +1353,17 @@ class InputModel {
           stopGestureScrollFling();
           return;
         }
-        final dy = _gestureScrollFlingVelocity *
-            (_kGestureScrollFlushIntervalMs / 1000.0);
+        // 按真实经过时间 dt 积分与指数衰减，避免 Android 软解占用 UI 线程导致 Timer 抖动产生顿挫
+        final nowUs = DateTime.now().microsecondsSinceEpoch;
+        final dtSec =
+            ((nowUs - _lastGestureFlingUs) / 1000000.0).clamp(0.004, 0.050);
+        _lastGestureFlingUs = nowUs;
+        final dy = _gestureScrollFlingVelocity * dtSec;
         _accumulateGestureScrollDelta(dy, twoFinger: _gestureScrollFlingTwoFinger);
         _flushGestureScroll(cancelTimer: false);
-        _gestureScrollFlingVelocity *= _kGestureFlingDecay;
+        _gestureScrollFlingVelocity *=
+            pow(_kGestureFlingDecay, dtSec / (_kGestureScrollFlushIntervalMs / 1000.0))
+                .toDouble();
         if (_gestureScrollFlingVelocity.abs() < _kGestureFlingStopVelocity) {
           _flushGestureScroll(cancelTimer: true);
           stopGestureScrollFling();

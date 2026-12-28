@@ -18,12 +18,11 @@ enum GestureState {
 // vertical focal-point movement above the threshold becomes a scroll.
 const double kTwoFingerScaleThreshold = 0.10;
 const double kTwoFingerScrollThreshold = 15.0;
-const double kTwoFingerVerticalScrollThreshold = 8.0;
+const double kTwoFingerVerticalScrollThreshold = 6.0;
 const double kTwoFingerDirectionRatio = 1.5;
 
-// 判定期攒下的位移在转入滚动后按这个帧数匀速释放。一次补发会让首帧位移
-// 突增数倍，滚动量不再与手指位移成正比；分帧释放后总量守恒且每帧线性。
-const int kTwoFingerCarryFrames = 4;
+// 判定期攒下的位移在判定当帧立即释出一半、下一帧释出剩余一半，兼顾 0 延迟起步与平滑线性。
+const int kTwoFingerCarryFrames = 2;
 
 // Total focal-point travel (|dx| + |dy|) after which a two-finger gesture that
 // never became clearly vertical or clearly horizontal is committed to pan.
@@ -404,13 +403,21 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
         onTwoFingerScrollStart!(DragStartDetails(
             localPosition: d.localFocalPoint, globalPosition: d.focalPoint));
       }
-      // 判定期攒下的位移全额转入 carry，由滚动帧按固定步长匀速释放。既不让开头
-      // 8px 被吃掉（起步发滞），也不在一帧里冲出去（破坏线性）。
+      // 判定当帧立即吐出首份 carry 并触发首次滚动回调，消除判定帧空转导致的起手滞后；
+      // 剩余部分在下一帧释出，保证总量守恒且起步平滑。
       _lastTwoFingerGlobalPos = d.focalPoint;
       _lastTwoFingerLocalPos = d.localFocalPoint;
-      _twoFingerScrollCarryRemaining = _twoFingerCumDy;
-      _twoFingerScrollCarryStep = _twoFingerCumDy / kTwoFingerCarryFrames;
-      _twoFingerScrollCarryFramesLeft = kTwoFingerCarryFrames;
+      final firstHalf = _twoFingerCumDy / kTwoFingerCarryFrames;
+      _twoFingerScrollCarryRemaining = _twoFingerCumDy - firstHalf;
+      _twoFingerScrollCarryStep = _twoFingerScrollCarryRemaining;
+      _twoFingerScrollCarryFramesLeft = kTwoFingerCarryFrames - 1;
+      _recordTwoFingerScrollVelocity(firstHalf);
+      if (onTwoFingerScrollUpdate != null && firstHalf != 0.0) {
+        onTwoFingerScrollUpdate!(DragUpdateDetails(
+            globalPosition: d.focalPoint,
+            localPosition: d.localFocalPoint,
+            delta: Offset(0, firstHalf)));
+      }
       debugPrint("twoFingerPending -> twoFingerScroll");
       return;
     }

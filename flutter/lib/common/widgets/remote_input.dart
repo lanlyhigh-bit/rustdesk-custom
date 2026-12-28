@@ -549,7 +549,9 @@ class _RawTouchGestureDetectorRegionState
   // Two-finger vertical scroll (mobile). Disabled when the peer is an Android
   // device, matching the legacy three-finger behavior.
   onTwoFingerScrollStart(DragStartDetails d) async {
+    // 必须在任何 await 之前同步复位滚动状态，避免后续同步到达的首帧 Update 被异步回调反手清零。
     inputModel.stopGestureScrollFling();
+    inputModel.resetGestureScroll();
     _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) return;
     if (ffi.ffiModel.isPeerAndroid) return;
@@ -557,16 +559,15 @@ class _RawTouchGestureDetectorRegionState
     if (_touchModePanStarted) {
       _touchModePanStarted = false;
       if (handleTouch && !inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('up', MouseButtons.left);
+        inputModel.sendMouse('up', MouseButtons.left);
       }
     }
-    inputModel.resetGestureScroll();
-    // 触控模式下先将远端光标定位到双指落点，实现「指哪滚哪」。
+    // 触控模式下同步发起光标定位到双指落点（FIFO 排在首包滚动之前），实现真正「指哪滚哪」。
     if (handleTouch &&
         !inputModel.relativeMouseMode.value &&
         !ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy) &&
         ffi.cursorModel.isInRemoteRect(d.localPosition)) {
-      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
+      ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     }
   }
 

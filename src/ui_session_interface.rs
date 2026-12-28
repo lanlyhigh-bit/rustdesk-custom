@@ -490,9 +490,9 @@ impl<T: InvokeUiSession> Session<T> {
         }
         if value != "custom" {
             let last_auto_fps = self.lc.read().unwrap().last_auto_fps;
-            if last_auto_fps.unwrap_or(usize::MAX) >= 30 {
-                // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
+            if last_auto_fps.unwrap_or(usize::MAX) >= 60 {
+                // 预设画质默认帧率上限放宽至 60 fps（弱网或软解吃紧时仍会自动降帧）
+                let msg = self.lc.write().unwrap().set_custom_fps(60, false);
                 self.send(Data::Message(msg));
             }
         }
