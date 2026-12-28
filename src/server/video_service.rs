@@ -721,6 +721,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        log::error!("loop diag: iter start, spf={:?}", spf);
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -1202,6 +1203,11 @@ fn handle_one_frame(
             // 因此这里对首帧失败不 bail，只让循环继续；
             // 真正连续失败达到阈值时仍按原逻辑 SWITCH。
             let first_frame_fail = first && *encode_fail_counter <= 1;
+            log::error!(
+                "encode fail diag: first={first}, counter={}, hw={}, repeat={repeat}, fff={first_frame_fail}",
+                *encode_fail_counter,
+                encoder.is_hardware()
+            );
             if first_frame_fail {
                 // 首帧未就绪属正常，继续下一轮；不计入失败阈值
                 log::info!(
