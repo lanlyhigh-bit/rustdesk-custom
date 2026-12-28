@@ -1183,12 +1183,25 @@ fn handle_one_frame(
                 3
             };
             let repeat = !encoder.latency_free();
-            // repeat encoders can reach max_fail_times on the first frame
-            if (first && !repeat) || *encode_fail_counter >= max_fail_times {
+            // 定制（3.0.14）：首帧编码失败必须重建采集器，无论编码器是否 repeat。
+            // 原判断 `(first && !repeat)` 让 repeat 编码器（hevc_videotoolbox 等带
+            // 低延迟模式的硬件编码器）首帧失败时只累加计数、不 SWITCH：
+            // macOS 上 CGDisplayStream 在屏幕静止时不回调，采集器缓冲为空，
+            // 编码器拿不到帧 → "no valid frame"；此时既不 SWITCH 也没有新帧，
+            // 视频流永久停摆，控制端表现为「连上但没有画面」直到超时断连。
+            // 重建采集器会重新走 bootstrap 拿到一帧静态画面（quartz.rs 的定制逻辑），
+            // 从而恢复出帧。
+            let first_frame_fail = first && *encode_fail_counter <= 1;
+            if first_frame_fail || (first && !repeat) || *encode_fail_counter >= max_fail_times {
                 *encode_fail_counter = 0;
                 if encoder.is_hardware() {
                     encoder.disable();
                     log::error!("switch due to encoding fails, first frame: {first}, error: {e:?}");
+                    bail!("SWITCH");
+                }
+                if first_frame_fail {
+                    // 非硬件编码器（如 AV1 软解）也要重建采集器以拿到 bootstrap 帧
+                    log::error!("switch due to encoding fails on first frame: {e:?}");
                     bail!("SWITCH");
                 }
             }
