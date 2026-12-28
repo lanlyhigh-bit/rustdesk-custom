@@ -1183,25 +1183,38 @@ fn handle_one_frame(
                 3
             };
             let repeat = !encoder.latency_free();
-            // 定制（3.0.14）：首帧编码失败必须重建采集器，无论编码器是否 repeat。
-            // 原判断 `(first && !repeat)` 让 repeat 编码器（hevc_videotoolbox 等带
-            // 低延迟模式的硬件编码器）首帧失败时只累加计数、不 SWITCH：
-            // macOS 上 CGDisplayStream 在屏幕静止时不回调，采集器缓冲为空，
-            // 编码器拿不到帧 → "no valid frame"；此时既不 SWITCH 也没有新帧，
-            // 视频流永久停摆，控制端表现为「连上但没有画面」直到超时断连。
-            // 重建采集器会重新走 bootstrap 拿到一帧静态画面（quartz.rs 的定制逻辑），
-            // 从而恢复出帧。
+            // 定制（3.0.15）：首帧编码失败不重建采集器，只继续喂帧。
+            //
+            // 根因：hwcodec 的 `encode` 把 C 层错误码吞成「0 帧」
+            // （`Err(_) => Ok(vec![])`），而 C 层 `do_encode` 在
+            // `avcodec_receive_packet` 返回 EAGAIN 时（编码器有延迟、尚未吐包，
+            // 属**正常状态**）同样返回 -1，与真错误无法区分。上层看到「0 帧」
+            // 就报 "no valid frame"。
+            //
+            // 旧逻辑 `first && !repeat` 让 repeat 编码器（hevc_videotoolbox）
+            // 首帧失败时只累加计数、不 SWITCH；但 `max_fail_times=3` 在
+            // 编码器始终不出包时也永远达不到 ⇒ 永久卡死（控制端黑屏到超时断连）。
+            // 3.0.14 改成首帧失败即 SWITCH 也不对：重建采集器后编码器仍是新的，
+            // 同样不出包，且会连带丢掉采集缓冲。
+            //
+            // 正确做法：首帧失败只是「编码器还没准备好」，继续喂下一帧即可；
+            // 编码器一旦吐出第一包，后续就正常了。
+            // 因此这里对首帧失败不 bail，只让循环继续；
+            // 真正连续失败达到阈值时仍按原逻辑 SWITCH。
             let first_frame_fail = first && *encode_fail_counter <= 1;
-            if first_frame_fail || (first && !repeat) || *encode_fail_counter >= max_fail_times {
+            if first_frame_fail {
+                // 首帧未就绪属正常，继续下一轮；不计入失败阈值
+                log::info!(
+                    "first frame not ready from encoder ({e:?}), keep feeding frames"
+                );
+                *encode_fail_counter = 0;
+                return Ok(send_conn_ids);
+            }
+            if (first && !repeat) || *encode_fail_counter >= max_fail_times {
                 *encode_fail_counter = 0;
                 if encoder.is_hardware() {
                     encoder.disable();
                     log::error!("switch due to encoding fails, first frame: {first}, error: {e:?}");
-                    bail!("SWITCH");
-                }
-                if first_frame_fail {
-                    // 非硬件编码器（如 AV1 软解）也要重建采集器以拿到 bootstrap 帧
-                    log::error!("switch due to encoding fails on first frame: {e:?}");
                     bail!("SWITCH");
                 }
             }
