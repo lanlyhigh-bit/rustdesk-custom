@@ -86,6 +86,7 @@ extern "C" {
         wheel1: i32,
         ...
     ) -> *mut MyCGEvent;
+    fn CGEventSetIntegerValueField(event: *mut MyCGEvent, field: u32, value: i64);
     fn CGEventSourceKeyState(stateID: i32, key: u16) -> bool;
 }
 
@@ -719,15 +720,51 @@ impl Enigo {
             return;
         }
         if let Some(src) = self.event_source.as_ref() {
-            // 像素级触控板滚动单次投递完整位移，避免循环发送大量 ±1 CGEvent 造成 WindowServer 排队粘滞
+            // 像素级触控板滚动单次投递完整位移，并显式写入连续像素字段，
+            // 绕过 macOS 按事件间隔触发的非线性滚轮加速度曲线，实现 1:1 线性滚动。
             if is_track_pad {
+                const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+                const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS1: u32 = 93;
+                const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS2: u32 = 94;
+                const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1: u32 = 96;
+                const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2: u32 = 97;
                 let delta = length.saturating_neg();
+                let delta64 = delta as i64;
+                let fixed64 = delta64 << 16;
                 unsafe {
                     let mouse_ev = if is_horizontal {
                         CGEventCreateScrollWheelEvent(&src, ScrollUnit::Pixel, 2, 0, delta)
                     } else {
                         CGEventCreateScrollWheelEvent(&src, ScrollUnit::Pixel, 1, delta)
                     };
+                    CGEventSetIntegerValueField(
+                        mouse_ev,
+                        K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+                        1,
+                    );
+                    if is_horizontal {
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2,
+                            delta64,
+                        );
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS2,
+                            fixed64,
+                        );
+                    } else {
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1,
+                            delta64,
+                        );
+                        CGEventSetIntegerValueField(
+                            mouse_ev,
+                            K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS1,
+                            fixed64,
+                        );
+                    }
                     CGEventPost(CGEventTapLocation::HID, mouse_ev);
                     CFRelease(mouse_ev as *const std::ffi::c_void);
                 }

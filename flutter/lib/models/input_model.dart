@@ -1216,7 +1216,7 @@ class InputModel {
   static const double _kGestureFlingDecay = 0.92;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
-  int _lastGestureScrollSendUs = 0;
+  int _gestureScrollIdleTicks = 0;
   Timer? _gestureScrollFlushTimer;
   Timer? _gestureScrollFlingTimer;
   double _gestureScrollFlingVelocity = 0.0;
@@ -1226,7 +1226,7 @@ class InputModel {
     _gestureScrollFlushTimer?.cancel();
     _gestureScrollFlushTimer = null;
     _gestureScrollUnsent = 0;
-    _lastGestureScrollSendUs = 0;
+    _gestureScrollIdleTicks = 0;
   }
 
   void stopGestureScrollFling() {
@@ -1240,9 +1240,12 @@ class InputModel {
     resetGestureScroll();
   }
 
-  void _flushGestureScroll() {
-    _gestureScrollFlushTimer?.cancel();
-    _gestureScrollFlushTimer = null;
+  void _flushGestureScroll({bool cancelTimer = true}) {
+    if (cancelTimer) {
+      _gestureScrollFlushTimer?.cancel();
+      _gestureScrollFlushTimer = null;
+      _gestureScrollIdleTicks = 0;
+    }
     if (isViewOnly || isViewCamera) {
       _gestureScrollUnsent = 0;
       return;
@@ -1250,7 +1253,6 @@ class InputModel {
     final int y = _gestureScrollUnsent.truncate();
     if (y == 0) return;
     _gestureScrollUnsent -= y.toDouble();
-    _lastGestureScrollSendUs = DateTime.now().microsecondsSinceEpoch;
     bind.sessionSendMouse(
         sessionId: sessionId,
         msg: json.encode(modify({
@@ -1261,7 +1263,25 @@ class InputModel {
         })));
   }
 
-  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在手机屏幕上接近 1:1 视觉跟手。
+  void _onGestureScrollTick(Timer _) {
+    if (isViewOnly || isViewCamera) {
+      resetGestureScroll();
+      return;
+    }
+    if (_gestureScrollUnsent.truncate() != 0) {
+      _gestureScrollIdleTicks = 0;
+      _flushGestureScroll(cancelTimer: false);
+    } else {
+      _gestureScrollIdleTicks += 1;
+      if (_gestureScrollIdleTicks >= 2) {
+        _gestureScrollFlushTimer?.cancel();
+        _gestureScrollFlushTimer = null;
+        _gestureScrollIdleTicks = 0;
+      }
+    }
+  }
+
+  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在不同分辨率与横竖屏下保持线性跟手。
   double _twoFingerVisualGain(String? platform) {
     final ffi = parent.target;
     final rawCanvasScale = ffi?.canvasModel.scale ?? 1.0;
@@ -1269,16 +1289,13 @@ class InputModel {
     if (platform == kPeerPlatformMacOS) {
       final pi = ffi?.ffiModel.pi;
       final peerScale = pi != null ? pi.scaleOfDisplay(pi.currentDisplay) : 1.0;
-      // macOS Pixel 滚动单位为逻辑点(pt)，对应 peerScale 个物理像素；
-      // 除以 (canvasScale * peerScale) 后，远端内容在手机屏幕上的位移约等于手指位移。
-      return (1.0 / (canvasScale * peerScale)).clamp(0.5, 6.0);
+      // 适当收敛竖屏增益上限（3.0），避免高倍率放大手指微抖造成速度突跳
+      return (1.0 / (canvasScale * peerScale)).clamp(0.6, 3.0);
     }
-    // Windows WHEEL_DELTA 基准按 1:1 缩放约 2.2 delta/px，按画布缩放自适应补偿。
-    return (2.2 / canvasScale).clamp(2.2, 24.0);
+    return (2.2 / canvasScale).clamp(2.2, 14.0);
   }
 
-  void gestureScroll(double fingerDy, {bool twoFinger = false}) {
-    if (isViewOnly || isViewCamera) return;
+  void _accumulateGestureScrollDelta(double fingerDy, {bool twoFinger = false}) {
     syncScrollOptionsIfNeeded();
     final platform = peerPlatform;
     final double delta;
@@ -1300,22 +1317,21 @@ class InputModel {
     }
     _gestureScrollPendingType = type;
     _gestureScrollUnsent += delta;
-    if (_gestureScrollUnsent.truncate() == 0) return;
+  }
 
-    final nowUs = DateTime.now().microsecondsSinceEpoch;
-    final intervalUs = _kGestureScrollFlushIntervalMs * 1000;
-    final elapsedUs = nowUs - _lastGestureScrollSendUs;
-    if (_lastGestureScrollSendUs == 0 || elapsedUs >= intervalUs) {
-      _flushGestureScroll();
-    } else if (_gestureScrollFlushTimer == null) {
-      final remainMs = ((intervalUs - elapsedUs) / 1000).ceil().clamp(1, _kGestureScrollFlushIntervalMs);
-      _gestureScrollFlushTimer =
-          Timer(Duration(milliseconds: remainMs), _flushGestureScroll);
-    }
+  void gestureScroll(double fingerDy, {bool twoFinger = false}) {
+    if (isViewOnly || isViewCamera) return;
+    _accumulateGestureScrollDelta(fingerDy, twoFinger: twoFinger);
+    // 严格固定 16ms 周期均匀 flush，消除 120Hz 触控与不定长定时混搭导致的 1x/2x 发包锯齿
+    _gestureScrollIdleTicks = 0;
+    _gestureScrollFlushTimer ??= Timer.periodic(
+      const Duration(milliseconds: _kGestureScrollFlushIntervalMs),
+      _onGestureScrollTick,
+    );
   }
 
   void endGestureScroll(double velocityY, {bool twoFinger = false}) {
-    _flushGestureScroll();
+    _flushGestureScroll(cancelTimer: true);
     stopGestureScrollFling();
     if (isViewOnly || isViewCamera) return;
     if (velocityY.abs() < _kGestureFlingMinVelocity) return;
@@ -1333,10 +1349,11 @@ class InputModel {
         }
         final dy = _gestureScrollFlingVelocity *
             (_kGestureScrollFlushIntervalMs / 1000.0);
-        gestureScroll(dy, twoFinger: _gestureScrollFlingTwoFinger);
+        _accumulateGestureScrollDelta(dy, twoFinger: _gestureScrollFlingTwoFinger);
+        _flushGestureScroll(cancelTimer: false);
         _gestureScrollFlingVelocity *= _kGestureFlingDecay;
         if (_gestureScrollFlingVelocity.abs() < _kGestureFlingStopVelocity) {
-          _flushGestureScroll();
+          _flushGestureScroll(cancelTimer: true);
           stopGestureScrollFling();
         }
       },
