@@ -715,26 +715,36 @@ impl Enigo {
 
     #[inline]
     fn mouse_scroll_impl(&mut self, length: i32, is_track_pad: bool, is_horizontal: bool) {
-        let mut scroll_direction = -1; // 1 left -1 right;
-        let mut length = length;
-
-        if length < 0 {
-            length *= -1;
-            scroll_direction *= -1;
+        if length == 0 {
+            return;
         }
-
         if let Some(src) = self.event_source.as_ref() {
-            for _ in 0..length {
+            // 像素级触控板滚动单次投递完整位移，避免循环发送大量 ±1 CGEvent 造成 WindowServer 排队粘滞
+            if is_track_pad {
+                let delta = length.saturating_neg();
                 unsafe {
-                    let units = if is_track_pad {
-                        ScrollUnit::Pixel
+                    let mouse_ev = if is_horizontal {
+                        CGEventCreateScrollWheelEvent(&src, ScrollUnit::Pixel, 2, 0, delta)
                     } else {
-                        ScrollUnit::Line
+                        CGEventCreateScrollWheelEvent(&src, ScrollUnit::Pixel, 1, delta)
                     };
+                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                }
+                return;
+            }
+            let mut scroll_direction = -1; // 1 left -1 right;
+            let mut count = length;
+            if count < 0 {
+                count = count.saturating_neg();
+                scroll_direction *= -1;
+            }
+            for _ in 0..count {
+                unsafe {
                     let mouse_ev = if is_horizontal {
                         CGEventCreateScrollWheelEvent(
                             &src,
-                            units,
+                            ScrollUnit::Line,
                             2, // CGWheelCount 1 = y 2 = xy 3 = xyz
                             0,
                             scroll_direction,
@@ -742,7 +752,7 @@ impl Enigo {
                     } else {
                         CGEventCreateScrollWheelEvent(
                             &src,
-                            units,
+                            ScrollUnit::Line,
                             1, // CGWheelCount 1 = y 2 = xy 3 = xyz
                             scroll_direction,
                         )

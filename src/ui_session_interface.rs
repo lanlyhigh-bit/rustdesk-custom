@@ -1513,9 +1513,15 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     fn set_custom_resolution(&self, display: &SwitchDisplay) {
-        if display.width == display.original_resolution.width
-            && display.height == display.original_resolution.height
-        {
+        let orig = &display.original_resolution;
+        // macOS Retina(HiDPI) 下 SwitchDisplay 上报的是物理像素（如 3840x2160），
+        // 而 original_resolution 与菜单下发的分辨率是逻辑尺寸（如 1920x1080），需兼容 2x 匹配。
+        let is_original = (display.width == orig.width && display.height == orig.height)
+            || (orig.width > 0
+                && orig.height > 0
+                && display.width == orig.width * 2
+                && display.height == orig.height * 2);
+        if is_original {
             self.lc
                 .write()
                 .unwrap()
@@ -1523,12 +1529,19 @@ impl<T: InvokeUiSession> Session<T> {
         } else {
             let last_change_display = self.last_change_display.lock().unwrap();
             if last_change_display.display == display.display {
-                let wh = if last_change_display.is_the_same_record(
+                let matched = last_change_display.is_the_same_record(
                     display.display,
                     display.width,
                     display.height,
-                ) {
-                    Some((display.width, display.height))
+                ) || (display.width % 2 == 0
+                    && display.height % 2 == 0
+                    && last_change_display.is_the_same_record(
+                        display.display,
+                        display.width / 2,
+                        display.height / 2,
+                    ));
+                let wh = if matched {
+                    Some((last_change_display.width, last_change_display.height))
                 } else {
                     // display origin is changed, or some other events.
                     None

@@ -1210,10 +1210,10 @@ class InputModel {
   // 抬手惯性按相同周期等比调整衰减系数（0.947^2 = 0.897），保持原有滑行距离与时长。
   static const double _kTwoFingerScrollScale = 0.25;
   static const int _kGestureScrollFlushIntervalMs = 16;
-  static const double _kGestureFlingMinVelocity = 350.0;
+  static const double _kGestureFlingMinVelocity = 200.0;
   static const double _kGestureFlingMaxVelocity = 3200.0;
-  static const double _kGestureFlingStopVelocity = 80.0;
-  static const double _kGestureFlingDecay = 0.897;
+  static const double _kGestureFlingStopVelocity = 50.0;
+  static const double _kGestureFlingDecay = 0.92;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
   int _lastGestureScrollSendUs = 0;
@@ -1261,26 +1261,45 @@ class InputModel {
         })));
   }
 
+  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在手机屏幕上接近 1:1 视觉跟手。
+  double _twoFingerVisualGain(String? platform) {
+    final ffi = parent.target;
+    final rawCanvasScale = ffi?.canvasModel.scale ?? 1.0;
+    final canvasScale = rawCanvasScale > 0.05 ? rawCanvasScale : 1.0;
+    if (platform == kPeerPlatformMacOS) {
+      final pi = ffi?.ffiModel.pi;
+      final peerScale = pi != null ? pi.scaleOfDisplay(pi.currentDisplay) : 1.0;
+      // macOS Pixel 滚动单位为逻辑点(pt)，对应 peerScale 个物理像素；
+      // 除以 (canvasScale * peerScale) 后，远端内容在手机屏幕上的位移约等于手指位移。
+      return (1.0 / (canvasScale * peerScale)).clamp(0.5, 6.0);
+    }
+    // Windows WHEEL_DELTA 基准按 1:1 缩放约 2.2 delta/px，按画布缩放自适应补偿。
+    return (2.2 / canvasScale).clamp(2.2, 24.0);
+  }
+
   void gestureScroll(double fingerDy, {bool twoFinger = false}) {
     if (isViewOnly || isViewCamera) return;
     syncScrollOptionsIfNeeded();
     final platform = peerPlatform;
-    final double perPx;
+    final double delta;
     final String type;
     if (platform == kPeerPlatformWindows) {
-      perPx = 120 / 4 * _scrollSpeed; // WHEEL_DELTA 单位
       type = 'trackpad';
+      delta = twoFinger
+          ? fingerDy * _twoFingerVisualGain(platform) * _scrollSpeed
+          : fingerDy * (120 / 4 * _scrollSpeed);
     } else if (platform == kPeerPlatformMacOS) {
-      // 4.0 * 0.25 = 1.0 px/px，与原生触控板及 Windows 端滚动距离对齐
-      perPx = 4.0 * _scrollSpeed;
       type = 'trackpad';
+      delta = twoFinger
+          ? fingerDy * _twoFingerVisualGain(platform) * _scrollSpeed
+          : fingerDy * (4.0 * _scrollSpeed);
     } else {
-      perPx = _scrollSpeed / 4; // 整格
       type = 'wheel';
+      final scaledDy = twoFinger ? fingerDy * _kTwoFingerScrollScale : fingerDy;
+      delta = scaledDy * (_scrollSpeed / 4);
     }
-    final scaledDy = twoFinger ? fingerDy * _kTwoFingerScrollScale : fingerDy;
     _gestureScrollPendingType = type;
-    _gestureScrollUnsent += scaledDy * perPx;
+    _gestureScrollUnsent += delta;
     if (_gestureScrollUnsent.truncate() == 0) return;
 
     final nowUs = DateTime.now().microsecondsSinceEpoch;
