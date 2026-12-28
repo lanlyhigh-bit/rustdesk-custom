@@ -4317,12 +4317,18 @@ pub mod peer_online {
             f(onlines, offlines)
         } else {
             let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
-                Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
-                }
-                Err(e) => {
-                    log::debug!("query onlines, {}", &e);
+            for attempt in 0..2 {
+                match query_online_states_(&ids, query_timeout).await {
+                    Ok((onlines, offlines)) => {
+                        f(onlines, offlines);
+                        return;
+                    }
+                    Err(e) => {
+                        log::debug!("query onlines (attempt {}), {}", attempt + 1, &e);
+                        if attempt == 0 {
+                            sleep(0.3).await;
+                        }
+                    }
                 }
             }
         }

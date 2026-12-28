@@ -987,6 +987,16 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
+        // 分辨率变更时立即失效该显示器的旧尺寸 RGBA 缓冲，防止软渲染拿旧帧按新宽高绘制产生花屏
+        if let Some(rgba_data) = self
+            .display_rgbas
+            .write()
+            .unwrap()
+            .get_mut(&(display.display as usize))
+        {
+            rgba_data.valid = false;
+            rgba_data.data.clear();
+        }
         let resolutions = serialize_resolutions(&display.resolutions.resolutions);
         self.push_event(
             "switch_display",

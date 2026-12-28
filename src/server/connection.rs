@@ -4775,6 +4775,8 @@ impl Connection {
                             r.height,
                             e
                         );
+                    } else {
+                        self.refresh_video_display(Some(display_idx));
                     }
                 }
             }

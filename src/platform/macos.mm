@@ -298,10 +298,16 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
             bitDepth(currentMode) == bitDepth(mode)) {
 
             if (isHiDPIMode(mode)) {
-                preferredHiDPIMode = mode;
-                break;
+                if (!preferredHiDPIMode) {
+                    preferredHiDPIMode = mode;
+                }
+                if (tryHiDPI) {
+                    break;
+                }
             } else {
-                fallbackMode = mode;
+                if (!fallbackMode) {
+                    fallbackMode = mode;
+                }
                 if (!tryHiDPI) {
                     break;
                 }
@@ -309,10 +315,18 @@ extern "C" bool MacSetMode(CGDirectDisplayID display, uint32_t width, uint32_t h
         }
     }
 
-    if (preferredHiDPIMode) {
-        ret = setDisplayToMode(display, preferredHiDPIMode);
-    } else if (fallbackMode) {
-        ret = setDisplayToMode(display, fallbackMode);
+    if (tryHiDPI) {
+        if (preferredHiDPIMode) {
+            ret = setDisplayToMode(display, preferredHiDPIMode);
+        } else if (fallbackMode) {
+            ret = setDisplayToMode(display, fallbackMode);
+        }
+    } else {
+        if (fallbackMode) {
+            ret = setDisplayToMode(display, fallbackMode);
+        } else if (preferredHiDPIMode) {
+            ret = setDisplayToMode(display, preferredHiDPIMode);
+        }
     }
 
     CGDisplayModeRelease(currentMode);

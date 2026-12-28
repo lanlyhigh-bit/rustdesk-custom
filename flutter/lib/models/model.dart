@@ -1971,10 +1971,16 @@ class ImageModel with ChangeNotifier {
   decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final w = rect?.width.toInt() ?? 0;
+    final h = rect?.height.toInt() ?? 0;
+    // 分辨率切换窗口内旧尺寸帧与新 display 尺寸不匹配时会造成 stride 错位花屏，直接丢弃等待新帧
+    if (w <= 0 || h <= 0 || rgba.length != w * h * 4) {
+      return;
+    }
     final image = await img.decodeImageFromPixels(
       rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
+      w,
+      h,
       isWeb | isWindows | isLinux
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,

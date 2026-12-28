@@ -321,7 +321,8 @@ class _PeersViewState extends State<_PeersView>
       while (!_exit) {
         final now = DateTime.now();
         if (!setEquals(_curPeers, _lastQueryPeers)) {
-          if (now.difference(_lastChangeTime) > const Duration(seconds: 1)) {
+          if (now.difference(_lastChangeTime) >
+              const Duration(milliseconds: 150)) {
             _queryOnlines(false);
           }
         } else {

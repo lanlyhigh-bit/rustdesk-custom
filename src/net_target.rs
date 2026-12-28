@@ -23,8 +23,8 @@ use hbb_common::{
     log, tokio,
 };
 
-/// 单地址 TCP 探测上限。并发执行，不叠加；适当放宽以容忍无线首包/ARP 抖动。
-const PROBE_TIMEOUT_MS: u64 = 1_000;
+/// 单地址 TCP 探测上限。并发执行，不叠加；兼顾无线首包抖动与冷启动在线查询响应速度。
+const PROBE_TIMEOUT_MS: u64 = 500;
 /// 非全局 IPv6 先连通时，给未完成的全局 IPv6 留的宽限窗口（Happy Eyeballs）。
 const IPV6_GRACE_MS: u64 = 200;
 /// 选址结果短期粘性缓存时长，避免高丢包无线下每次请求在 IPv4/IPv6 间反复横跳。

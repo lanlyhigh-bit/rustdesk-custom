@@ -2037,6 +2037,18 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
     let display = name.parse::<u32>().map_err(|e| anyhow!(e))?;
     unsafe {
+        // 远程主动切换分辨率优先选用真实像素模式（非 HiDPI），避免选 1080p 仍推 4K 像素流
+        if NO == MacSetMode(display, width as _, height as _, false) {
+            bail!("MacSetMode failed");
+        }
+    }
+    Ok(())
+}
+
+pub fn restore_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
+    let display = name.parse::<u32>().map_err(|e| anyhow!(e))?;
+    unsafe {
+        // 断连恢复本机原始分辨率时优先匹配 HiDPI，保留用户原本的 Retina 清晰度
         if NO == MacSetMode(display, width as _, height as _, true) {
             bail!("MacSetMode failed");
         }
