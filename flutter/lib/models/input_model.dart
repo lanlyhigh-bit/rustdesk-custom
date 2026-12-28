@@ -1210,10 +1210,10 @@ class InputModel {
   // 抬手惯性按相同周期等比调整衰减系数（0.947^2 = 0.897），保持原有滑行距离与时长。
   static const double _kTwoFingerScrollScale = 0.25;
   static const int _kGestureScrollFlushIntervalMs = 16;
-  static const double _kGestureFlingMinVelocity = 200.0;
-  static const double _kGestureFlingMaxVelocity = 3200.0;
-  static const double _kGestureFlingStopVelocity = 50.0;
-  static const double _kGestureFlingDecay = 0.92;
+  static const double _kGestureFlingMinVelocity = 400.0;
+  static const double _kGestureFlingMaxVelocity = 2200.0;
+  static const double _kGestureFlingStopVelocity = 80.0;
+  static const double _kGestureFlingDecay = 0.82;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
   int _gestureScrollIdleTicks = 0;
@@ -1281,7 +1281,7 @@ class InputModel {
     }
   }
 
-  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在不同分辨率与横竖屏下保持线性跟手。
+  /// 计算当前画布缩放与远端显示缩放比，让双指滚动在不同分辨率与横竖屏下保持柔和线性跟手。
   double _twoFingerVisualGain(String? platform) {
     final ffi = parent.target;
     final rawCanvasScale = ffi?.canvasModel.scale ?? 1.0;
@@ -1289,10 +1289,10 @@ class InputModel {
     if (platform == kPeerPlatformMacOS) {
       final pi = ffi?.ffiModel.pi;
       final peerScale = pi != null ? pi.scaleOfDisplay(pi.currentDisplay) : 1.0;
-      // 适当收敛竖屏增益上限（3.0），避免高倍率放大手指微抖造成速度突跳
-      return (1.0 / (canvasScale * peerScale)).clamp(0.6, 3.0);
+      // 柔和阅读节奏：抑制高倍率放大导致的飞屏漏看内容，上限收敛到 1.5
+      return (0.55 / (canvasScale * peerScale)).clamp(0.45, 1.5);
     }
-    return (2.2 / canvasScale).clamp(2.2, 14.0);
+    return (1.4 / canvasScale).clamp(1.4, 8.0);
   }
 
   void _accumulateGestureScrollDelta(double fingerDy, {bool twoFinger = false}) {
