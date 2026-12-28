@@ -1788,7 +1788,10 @@ impl VideoHandler {
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
-                } else {
+                } else if res.is_err() {
+                    // 定制（3.0.13）：只有真正的错误才算解码失败。
+                    // Ok(false) 表示本轮没有产出新帧（硬解流水线输出滞后一帧是正常状态），
+                    // 把它计为失败会在首帧就顶满 fail_counter，直接判定该编码不支持。
                     if self.fail_counter < usize::MAX {
                         if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
                             log::error!("decode first frame failed");
