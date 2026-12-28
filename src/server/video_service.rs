@@ -721,7 +721,6 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        log::error!("loop diag: iter start, spf={:?}", spf);
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -1184,38 +1183,7 @@ fn handle_one_frame(
                 3
             };
             let repeat = !encoder.latency_free();
-            // 定制（3.0.15）：首帧编码失败不重建采集器，只继续喂帧。
-            //
-            // 根因：hwcodec 的 `encode` 把 C 层错误码吞成「0 帧」
-            // （`Err(_) => Ok(vec![])`），而 C 层 `do_encode` 在
-            // `avcodec_receive_packet` 返回 EAGAIN 时（编码器有延迟、尚未吐包，
-            // 属**正常状态**）同样返回 -1，与真错误无法区分。上层看到「0 帧」
-            // 就报 "no valid frame"。
-            //
-            // 旧逻辑 `first && !repeat` 让 repeat 编码器（hevc_videotoolbox）
-            // 首帧失败时只累加计数、不 SWITCH；但 `max_fail_times=3` 在
-            // 编码器始终不出包时也永远达不到 ⇒ 永久卡死（控制端黑屏到超时断连）。
-            // 3.0.14 改成首帧失败即 SWITCH 也不对：重建采集器后编码器仍是新的，
-            // 同样不出包，且会连带丢掉采集缓冲。
-            //
-            // 正确做法：首帧失败只是「编码器还没准备好」，继续喂下一帧即可；
-            // 编码器一旦吐出第一包，后续就正常了。
-            // 因此这里对首帧失败不 bail，只让循环继续；
-            // 真正连续失败达到阈值时仍按原逻辑 SWITCH。
-            let first_frame_fail = first && *encode_fail_counter <= 1;
-            log::error!(
-                "encode fail diag: first={first}, counter={}, hw={}, repeat={repeat}, fff={first_frame_fail}",
-                *encode_fail_counter,
-                encoder.is_hardware()
-            );
-            if first_frame_fail {
-                // 首帧未就绪属正常，继续下一轮；不计入失败阈值
-                log::info!(
-                    "first frame not ready from encoder ({e:?}), keep feeding frames"
-                );
-                *encode_fail_counter = 0;
-                return Ok(send_conn_ids);
-            }
+            // repeat encoders can reach max_fail_times on the first frame
             if (first && !repeat) || *encode_fail_counter >= max_fail_times {
                 *encode_fail_counter = 0;
                 if encoder.is_hardware() {

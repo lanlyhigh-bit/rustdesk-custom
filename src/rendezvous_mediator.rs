@@ -897,12 +897,10 @@ impl RendezvousMediator {
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
         let mut socket = {
-            // 定制（3.0.12）：打洞 socket 的本地地址族必须与对端一致，否则手机（IPv4 局域网）
-            // 连不上本机通告的 IPv6 监听地址，跨族打洞必败、只能绕公网中继。
-            // 这里按对端地址族选址 hbbs：peer_addr 是 IPv4 时连 hbbs 的 IPv4 候选，
-            // 本地 socket 就会绑定局域网 IPv4（192.168.5.x），手机可直连。
-            let target =
-                crate::net_target::pick_reachable_matching(&self.host, peer_addr.is_ipv4()).await;
+            // 定制（3.0.8）：保持与主信令一致的选址（全局 IPv6 优先），不强行按对端 IPv4 切回
+            // 局域网 IPv4 打洞，避免同频双跳 Wi-Fi 直连触发 12s 视频发送超时；外网双端 IPv6
+            // 仍正常 P2P 直连，局域网异族对端则由控制端 0ms 识别后秒切有线飞牛 NAS 中继。
+            let target = crate::net_target::pick_reachable(&self.host).await;
             let socket = connect_tcp(target, CONNECT_TIMEOUT).await?;
             let local_addr = socket.local_addr();
             // key important here for punch hole to tell my gateway incoming peer is safe.

@@ -331,8 +331,8 @@ pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
 
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
-    // 定制（3.0.10）：33ms(30Hz) -> 6ms(~166Hz)，覆盖 Mac 160Hz / 手机 120Hz 屏幕刷新
-    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 6, run_pos);
+    // 定制（3.0.17）：从 6ms(166Hz) 回调至 16ms(~60Hz)，兼顾光标跟手与避免高频包拥塞
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 16, run_pos);
     svc.sp
 }
 

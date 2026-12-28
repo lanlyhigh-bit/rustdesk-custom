@@ -768,10 +768,10 @@ impl Client {
         // Run all connection attempts concurrently, return the first successful one
         let mut direct_fut = select_ok(connect_futures);
         // 定制（2026-11-24 / 2026-12-27）：直连先跑 RELAY_HEAD_START_MS，还没通就并发
-        // 申请中继，谁先通用谁。3.0.8 起手机（IPv4 局域网）与桌面（IPv6 公网）跨族打洞
-        // 被跳过、必走中继，800ms 先手会让手机端白白多转半秒圈；收紧到 250ms，对端
-        // 真能直连时（毫秒级~两百毫秒）仍由直连胜出，中继也提前进入申请。
-        const RELAY_HEAD_START_MS: u64 = 250;
+        // 申请中继，谁先通用谁。自建 hbbr 在本地局域网时 RTT 仅 ~3ms，300ms 过短会把
+        // 正常的公网 IPv6 直连（含对端唤醒/握手约 350–800ms）抢杀成中继；放宽到 800ms，
+        // 既保护公网 P2P 直连，直连不通时仍比 2s 超时省掉 1.2s 空等。
+        const RELAY_HEAD_START_MS: u64 = 800;
         let race_relay = !relay_server.is_empty()
             && !interface.is_force_relay()
             && !is_local
@@ -1788,10 +1788,7 @@ impl VideoHandler {
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
-                } else if res.is_err() {
-                    // 定制（3.0.13）：只有真正的错误才算解码失败。
-                    // Ok(false) 表示本轮没有产出新帧（硬解流水线输出滞后一帧是正常状态），
-                    // 把它计为失败会在首帧就顶满 fail_counter，直接判定该编码不支持。
+                } else {
                     if self.fail_counter < usize::MAX {
                         if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
                             log::error!("decode first frame failed");

@@ -236,13 +236,7 @@ impl HwRamEncoder {
                 data.append(v);
                 Ok(data)
             }
-            // 定制（3.0.15）：保留错误码，不要把编码器错误吞成「0 帧」。
-            // C 层 `do_encode` 在 `avcodec_receive_packet` 返回 EAGAIN 时
-            // （编码器有延迟、尚未吐包，属正常状态）也会返回 -1，与真错误无法区分；
-            // 原实现 `Err(_) => Ok(vec![])` 把两者都变成「0 帧」，
-            // 上层只能报 "no valid frame"，既误判失败又丢掉了真实错误信息。
-            // 这里把错误码透传，由上层按错误码区分处理。
-            Err(e) => bail!("encode failed: {}", e),
+            Err(_) => Ok(Vec::<EncodeFrame>::new()),
         }
     }
 

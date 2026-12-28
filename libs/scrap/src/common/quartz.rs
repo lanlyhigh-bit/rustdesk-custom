@@ -7,15 +7,6 @@ pub struct Capturer {
     inner: quartz::Capturer,
     frame: Arc<Mutex<Option<quartz::Frame>>>,
     saved_raw_data: Vec<u8>, // for faster compare and copy
-    /// 兜底帧的像素数据（BGRA）与行跨度。
-    ///
-    /// CGDisplayStream 只在屏幕内容变化时回调，屏幕静止时不会再有新帧。
-    /// 原实现里 bootstrap 帧被 `frame()` 取走后就丢弃了，之后缓冲恒空，
-    /// 编码循环只能拿到空输入 → "no valid frame"，视频流停摆。
-    /// 这里保留一份副本，缓冲为空时继续供给，保证控制端至少有画面。
-    /// 用 Arc 共享：兜底帧在静止时会被反复供给（4K 约 16MB/帧），
-    /// 逐帧深拷贝代价过高。
-    fallback_bgra: Option<(Arc<Vec<u8>>, usize)>,
 }
 
 impl Capturer {
@@ -54,11 +45,6 @@ impl Capturer {
         // 定制：截图尺寸/格式必须与采集器完全一致才使用。Retina、缩放分辨率、刚换显示器
         // 时两者可能不同，而下游按采集器的宽高读取缓冲，尺寸不符会越界或画面错乱。
         let (want_w, want_h) = (inner.width(), inner.height());
-        // 定制（3.0.14）：bootstrap 帧同时存一份副本作为兜底帧。
-        // 原实现只把它放进采集缓冲，被取走后即丢弃；屏幕静止时 stream 不再回调，
-        // 缓冲恒空 ⇒ 编码循环拿到空输入 ⇒ "no valid frame" ⇒ 视频流停摆、
-        // 控制端「连上但黑屏」直到超时断连。保留副本后，缓冲空时仍可供给画面。
-        let mut fallback_bgra: Option<(Arc<Vec<u8>>, usize)> = None;
         unsafe {
             if quartz::ffi::CGPreflightScreenCaptureAccess() {
                 let image = quartz::ffi::CGDisplayCreateImage(display_id);
@@ -87,12 +73,9 @@ impl Capturer {
                             {
                                 let len = raw_len as usize;
                                 let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
-                                let shared = Arc::new(bytes);
                                 if let Ok(mut g) = frame.lock() {
-                                    *g = Some(quartz::Frame::from_shared_bgra(shared.clone(), stride));
+                                    *g = Some(quartz::Frame::from_raw_bgra(bytes, stride));
                                 }
-                                // 兜底副本：屏幕静止、stream 不再回调时持续供给
-                                fallback_bgra = Some((shared, stride));
                             }
                             quartz::ffi::CFRelease(data);
                         }
@@ -106,7 +89,6 @@ impl Capturer {
             inner,
             frame,
             saved_raw_data: Vec::new(),
-            fallback_bgra,
         })
     }
 
@@ -138,21 +120,7 @@ impl crate::TraitCapturer for Capturer {
                         }))
                     }
 
-                    // 定制（3.0.14）：采集缓冲为空时回退到兜底帧（采集器建立时抓的
-                    // 静态画面）。屏幕静止时 CGDisplayStream 不再回调，缓冲会一直空，
-                    // 原实现直接返回 WouldBlock ⇒ 编码循环拿不到输入 ⇒
-                    // "no valid frame" ⇒ 视频流停摆、控制端黑屏直到超时断连。
-                    // 兜底帧不参与变化检测（would_block_if_equal），否则静态画面
-                    // 会被判为「与上次相同」而再次吞掉。
-                    None => match &self.fallback_bgra {
-                        Some((bytes, stride)) => Ok(Frame::PixelBuffer(PixelBuffer {
-                            frame: quartz::Frame::from_shared_bgra(bytes.clone(), *stride),
-                            data: PhantomData,
-                            width: self.width(),
-                            height: self.height(),
-                        })),
-                        None => Err(io::ErrorKind::WouldBlock.into()),
-                    },
+                    None => Err(io::ErrorKind::WouldBlock.into()),
                 }
             }
 

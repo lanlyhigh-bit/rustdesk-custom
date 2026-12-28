@@ -1,4 +1,4 @@
-use std::{ops, ptr, slice, sync::Arc};
+use std::{ops, ptr, slice};
 
 use super::ffi::*;
 
@@ -7,11 +7,6 @@ pub struct Frame {
     inner: &'static [u8],
     bgra: Vec<u8>,
     bgra_stride: usize,
-    /// 定制（3.0.14）：兜底帧的共享像素缓冲。
-    ///
-    /// 屏幕静止时兜底帧会被反复供给（4K 约 16MB/帧），逐帧深拷贝代价过高，
-    /// 这里用 Arc 共享同一份缓冲。bootstrap 帧与兜底帧共用此缓冲。
-    shared_bgra: Option<Arc<Vec<u8>>>,
 }
 
 impl Frame {
@@ -31,7 +26,6 @@ impl Frame {
             inner,
             bgra: Vec::new(),
             bgra_stride: 0,
-            shared_bgra: None,
         }
     }
 
@@ -40,9 +34,6 @@ impl Frame {
         // 定制：bootstrap 帧没有 IOSurface，用已转换的 bgra 参与变化检测，
         // 否则空 inner 会被 would_block_if_equal 判为"与上次相同"而吞掉首帧。
         if self.surface.is_null() {
-            if let Some(shared) = &self.shared_bgra {
-                return shared.as_slice();
-            }
             return &self.bgra;
         }
         self.inner
@@ -72,10 +63,6 @@ impl Frame {
 impl ops::Deref for Frame {
     type Target = [u8];
     fn deref<'a>(&'a self) -> &'a [u8] {
-        // 定制（3.0.14）：兜底帧共享缓冲时，Deref 也指向共享数据，避免深拷贝。
-        if let Some(shared) = &self.shared_bgra {
-            return shared.as_slice();
-        }
         &self.bgra
     }
 }
@@ -103,19 +90,6 @@ impl Frame {
             inner: &[],
             bgra: data,
             bgra_stride: stride,
-            shared_bgra: None,
-        }
-    }
-
-    // 定制（3.0.14）：从共享缓冲构造帧，零拷贝。
-    // 兜底帧在屏幕静止时会被反复供给（4K 约 16MB/帧），逐帧深拷贝代价过高。
-    pub fn from_shared_bgra(data: Arc<Vec<u8>>, stride: usize) -> Frame {
-        Frame {
-            surface: ptr::null_mut(),
-            inner: &[],
-            bgra: Vec::new(),
-            bgra_stride: stride,
-            shared_bgra: Some(data),
         }
     }
 }
