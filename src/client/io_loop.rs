@@ -1261,11 +1261,9 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
+        // 定制：自建低延迟中继下不对帧率额外打 8 折，统一按解码能力的 90% 留出队列余量。
+        let _ = direct;
+        let mut limited_fps = min_decode_fps * 9 / 10;
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
         }

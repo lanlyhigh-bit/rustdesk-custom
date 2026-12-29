@@ -1,4 +1,4 @@
-package com.carriez.flutter_hbb
+package com.lanly.remote
 
 import android.app.Activity
 import android.content.Intent

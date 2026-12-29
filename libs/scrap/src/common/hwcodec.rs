@@ -701,8 +701,52 @@ pub fn check_available_hwcodec() -> String {
     let vram_string = vram.2;
     #[cfg(not(feature = "vram"))]
     let vram_string = "".to_owned();
+    #[allow(unused_mut)]
+    let mut ram_encode = Encoder::available_encoders(ctx.clone(), Some(vram_string));
+    // 定制：上游 hwcodec 注释了 macOS h264_videotoolbox，Apple Silicon 上实测自检通过后启用，
+    // 显著降低移动端软解 CPU 负载与首帧耗时。
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !ram_encode.iter().any(|e| e.format == DataFormat::H264) {
+        let h264_ctx = EncodeContext {
+            name: "h264_videotoolbox".to_owned(),
+            ..ctx.clone()
+        };
+        if let Ok((_, _, len)) = ffmpeg_linesize_offset_length(
+            h264_ctx.pixfmt,
+            h264_ctx.width as _,
+            h264_ctx.height as _,
+            h264_ctx.align as _,
+        ) {
+            if let Ok(mut enc) = Encoder::new(h264_ctx) {
+                let yuv = vec![0u8; len as usize];
+                for attempt in 0..2 {
+                    let start = std::time::Instant::now();
+                    if let Ok(frames) = enc.encode(&yuv, attempt * 33) {
+                        if frames.len() == 1
+                            && frames[0].key == 1
+                            && start.elapsed().as_millis() < 1500
+                        {
+                            log::info!(
+                                "h264_videotoolbox test passed on attempt {} in {}ms",
+                                attempt + 1,
+                                start.elapsed().as_millis()
+                            );
+                            ram_encode.push(CodecInfo {
+                                name: "h264_videotoolbox".to_owned(),
+                                mc_name: None,
+                                format: DataFormat::H264,
+                                hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+                                priority: 0,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let c = HwCodecConfig {
-        ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
+        ram_encode,
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]
         vram_encode: vram.0,

@@ -4477,15 +4477,21 @@ impl Connection {
     }
 
     fn refresh_video_display(&self, display: Option<usize>) {
+        self.refresh_video_display_inner(display, false);
+    }
+
+    fn refresh_video_display_inner(&self, display: Option<usize>, force: bool) {
         // 定制：节流。距上次刷新不足 2 秒则跳过。防重连风暴把视频服务反复杀/建：
         // 每次刚建好就被杀，首帧永远出不来，控制端表现为黑屏或等不及待秒断。
-        // 客户端主动刷新、切显示器等低频操作不受影响（人不可能 2 秒内连点）。
+        // 切分辨率等明确变更传 force=true 绕过节流，避免首连记忆分辨率被 PeerInfo 刷新吞掉导致空等 1 秒。
         {
             let now = Instant::now();
             let mut last = self.last_refresh_video_instant.lock().unwrap();
-            if let Some(t) = *last {
-                if now.duration_since(t).as_secs_f64() < 2.0 {
-                    return;
+            if !force {
+                if let Some(t) = *last {
+                    if now.duration_since(t).as_secs_f64() < 2.0 {
+                        return;
+                    }
                 }
             }
             *last = Some(now);
@@ -4776,7 +4782,7 @@ impl Connection {
                             e
                         );
                     } else {
-                        self.refresh_video_display(Some(display_idx));
+                        self.refresh_video_display_inner(Some(display_idx), true);
                     }
                 }
             }

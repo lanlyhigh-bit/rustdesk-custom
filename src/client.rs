@@ -449,6 +449,7 @@ impl Client {
         if !key_is_server_pk {
             log::warn!("key is not the rendezvous server public key, skip secure_tcp; set hbbs -k _ and use id_ed25519.pub as key");
         }
+        let has_udp_probe = udp.1.is_some();
         if key_is_server_pk
             && !key.is_empty()
             && (!token.is_empty() || !switch_code.is_empty())
@@ -456,15 +457,21 @@ impl Client {
             secure_tcp(&mut socket, &key)
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
-        } else if let Some(udp) = udp.1.as_ref() {
+        }
+        if let Some(udp) = udp.1.as_ref() {
+            // 给 UDP NAT 探测留足 80~120ms 窗口（收到端口后立即退出，不拖慢局域网），
+            // 避免 0.5*RTT 在低延迟网络下只有几毫秒导致 UDP 打洞恒败。
+            let udp_wait = (rtt * 2).clamp(
+                std::time::Duration::from_millis(80),
+                std::time::Duration::from_millis(120),
+            );
             let tm = Instant::now();
             loop {
                 let port = *udp.lock().unwrap();
                 if port > 0 {
                     break;
                 }
-                // await for 0.5 RTT
-                if tm.elapsed() > rtt / 2 {
+                if tm.elapsed() >= udp_wait {
                     break;
                 }
                 hbb_common::sleep(0.001).await;
@@ -472,6 +479,11 @@ impl Client {
         }
         // Stop UDP NAT test task if still running
         stop_udp_tx.map(|tx| tx.send(()));
+        let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        // Client::_start 已并行发起纯 TCP 竞速分支，UDP 探测失败时直接退出，不再重复发起第二条 TCP 打洞与中继。
+        if has_udp_probe && udp_nat_port == 0 {
+            bail!("UDP NAT test failed, skip duplicate TCP punch");
+        }
         let mut msg_out = RendezvousMessage::new();
         let mut ipv6 = if crate::get_ipv6_punch_enabled() {
             if let Some((socket, addr)) = crate::get_ipv6_socket().await {
@@ -482,7 +494,6 @@ impl Client {
         } else {
             (None, None)
         };
-        let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
         let punch_type = if udp_nat_port > 0 { "UDP" } else { "TCP" };
         msg_out.set_punch_hole_request(PunchHoleRequest {
             id: peer.to_owned(),

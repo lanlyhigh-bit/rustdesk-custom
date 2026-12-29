@@ -566,6 +566,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     let display_idx = vs.idx;
     let sp = vs.sp;
+    // 在创建 capturer/encoder 前清理旧刷新标记，避免初始化耗时期间到达的切分辨率刷新被吞掉。
+    if sp.is_option_true(OPTION_REFRESH) {
+        sp.set_option_bool(OPTION_REFRESH, false);
+    }
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
     #[cfg(windows)]
     if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
@@ -628,10 +632,6 @@ fn run(vs: VideoService) -> ResultType<()> {
         .unwrap()
         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
     log::info!("initial quality: {quality:?}");
-
-    if sp.is_option_true(OPTION_REFRESH) {
-        sp.set_option_bool(OPTION_REFRESH, false);
-    }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
 
@@ -718,6 +718,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         frame_controller.reset();
+        let mut skip_sleep = false;
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
@@ -773,6 +774,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let was_first_frame = first_frame;
                     let send_conn_ids = handle_one_frame(
                         display_idx,
                         &sp,
@@ -785,6 +787,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    // VideoToolbox 等硬件编码器首帧预热常返回 no valid frame，立即补抓下一帧不空睡一个帧周期。
+                    if was_first_frame && encode_fail_counter > 0 {
+                        skip_sleep = true;
+                    }
                     frame_controller.set_send(now, send_conn_ids);
                     send_counter += 1;
                 }
@@ -890,7 +896,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
+        if !skip_sleep && elapsed < spf {
             std::thread::sleep(spf - elapsed);
         }
     }
