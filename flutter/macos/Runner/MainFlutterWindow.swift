@@ -98,8 +98,23 @@ final class RustDeskWindowDropTarget: NSView {
     private lazy var destinationURL: URL = {
         let destinationURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("Drops")
-        try? FileManager.default.createDirectory(
+        let fm = FileManager.default
+        try? fm.createDirectory(
             at: destinationURL, withIntermediateDirectories: true, attributes: nil)
+        // 启动拖拽目录时顺手清理超过 1 小时的过期临时文件，避免反复拖放累积占满临时盘
+        if let items = try? fm.contentsOfDirectory(
+            at: destinationURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: []
+        ) {
+            let expireBefore = Date().addingTimeInterval(-3600)
+            for item in items {
+                if let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   mtime < expireBefore {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
         return destinationURL
     }()
 

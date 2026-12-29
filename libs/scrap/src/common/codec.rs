@@ -142,17 +142,19 @@ impl Encoder {
             }),
 
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => match HwRamEncoder::new(config, i444) {
-                Ok(hw) => Ok(Encoder {
-                    codec: Box::new(hw),
-                }),
-                Err(e) => {
-                    log::error!("new hw encoder failed: {e:?}, clear config");
-                    HwCodecConfig::clear(false, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
-                    Err(e)
+            EncoderCfg::HWRAM(hw_cfg) => {
+                let hw_name = hw_cfg.name.clone();
+                match HwRamEncoder::new(EncoderCfg::HWRAM(hw_cfg), i444) {
+                    Ok(hw) => Ok(Encoder {
+                        codec: Box::new(hw),
+                    }),
+                    Err(e) => {
+                        log::error!("new hw encoder {hw_name} failed: {e:?}, disable this encoder");
+                        HwCodecConfig::disable_encoder(&hw_name);
+                        Err(e)
+                    }
                 }
-            },
+            }
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => match VRamEncoder::new(config, i444) {
                 Ok(tex) => Ok(Encoder {
@@ -981,7 +983,14 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let info;
     let mut s = System::new();
     s.refresh_memory();
-    let memory = s.available_memory() / 1024 / 1024 / 1024;
+    let mut memory = s.available_memory() / 1024 / 1024 / 1024;
+    // macOS 统一内存的 File Cache 可随时回收，旧版 sysinfo 未计入 available_memory 常报 0G，
+    // 避免 10 核 Mac 被错误锁死为单线程编解码。
+    #[cfg(target_os = "macos")]
+    if memory < 2 {
+        let total_gb = s.total_memory() / 1024 / 1024 / 1024;
+        memory = (total_gb / 2).max(4);
+    }
     #[cfg(windows)]
     {
         res = 0;

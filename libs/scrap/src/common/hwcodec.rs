@@ -39,6 +39,31 @@ lazy_static::lazy_static! {
     static ref CONFIG_SET_BY_IPC: std::sync::Arc<std::sync::Mutex<bool>> = Default::default();
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_HW_DECODE_DISABLED_H264: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static ANDROID_HW_DECODE_DISABLED_H265: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+fn is_android_hw_decode_disabled(format: DataFormat) -> bool {
+    match format {
+        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_H264.load(std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_H265.load(std::sync::atomic::Ordering::Relaxed),
+        _ => true,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn disable_android_hw_decode(format: DataFormat) {
+    match format {
+        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_H264.store(true, std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_H265.store(true, std::sync::atomic::Ordering::Relaxed),
+        _ => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HwRamEncoderConfig {
     pub name: String,
@@ -205,7 +230,8 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn disable(&self) {
-        HwCodecConfig::clear(false, true);
+        // 仅精确禁用当前失败的编码器，避免连坐清空同一设备上其他可用的硬编（例如 H264 失败连带杀掉 H265）。
+        HwCodecConfig::disable_encoder(&self.config.name);
     }
 }
 
@@ -307,25 +333,22 @@ impl HwRamEncoder {
 pub struct HwRamDecoder {
     decoder: Decoder,
     pub info: CodecInfo,
+    #[cfg(target_os = "android")]
+    mediacodec_fail_count: u8,
 }
 
 impl HwRamDecoder {
-    pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
+    fn soft_codec_info(format: CodecFormat) -> Option<CodecInfo> {
         let soft = CodecInfo::soft();
         match format {
-            CodecFormat::H264 => {
-                if let Some(v) = soft.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = soft.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
+            CodecFormat::H264 => soft.h264,
+            CodecFormat::H265 => soft.h265,
+            _ => None,
         }
+    }
+
+    pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
+        let mut info = Self::soft_codec_info(format);
         if enable_hwcodec_option() {
             let best = CodecInfo::prioritized(HwCodecConfig::get().ram_decode);
             match format {
@@ -357,17 +380,86 @@ impl HwRamDecoder {
             thread_count: codec_thread_num(16) as _,
         };
         match Decoder::new(ctx) {
-            Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
+            Ok(decoder) => Ok(HwRamDecoder {
+                decoder,
+                info,
+                #[cfg(target_os = "android")]
+                mediacodec_fail_count: 0,
+            }),
             Err(_) => {
+                // 硬解创建失败时仅禁用该格式硬解并立刻无缝回退到 FFmpeg 软解，避免黑屏。
+                #[cfg(target_os = "android")]
+                if info.name.contains("mediacodec") {
+                    log::warn!("create {} failed, fallback to software decoder", info.name);
+                    disable_android_hw_decode(info.format);
+                    if let Some(soft) = Self::soft_codec_info(format) {
+                        let soft_ctx = DecodeContext {
+                            name: soft.name.clone(),
+                            device_type: soft.hwdevice.clone(),
+                            thread_count: codec_thread_num(16) as _,
+                        };
+                        if let Ok(decoder) = Decoder::new(soft_ctx) {
+                            return Ok(HwRamDecoder {
+                                decoder,
+                                info: soft,
+                                mediacodec_fail_count: 0,
+                            });
+                        }
+                    }
+                }
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
     }
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
+        #[cfg(target_os = "android")]
+        if self.info.name.contains("mediacodec") && self.mediacodec_fail_count >= 4 {
+            log::warn!(
+                "Android MediaCodec decoder {} failed {} times, fallback to software decoder",
+                self.info.name,
+                self.mediacodec_fail_count
+            );
+            disable_android_hw_decode(self.info.format);
+            if let Some(soft) = Self::soft_codec_info(match self.info.format {
+                DataFormat::H264 => CodecFormat::H264,
+                DataFormat::H265 => CodecFormat::H265,
+                _ => CodecFormat::Unknown,
+            }) {
+                let soft_ctx = DecodeContext {
+                    name: soft.name.clone(),
+                    device_type: soft.hwdevice.clone(),
+                    thread_count: codec_thread_num(16) as _,
+                };
+                if let Ok(dec) = Decoder::new(soft_ctx) {
+                    self.decoder = dec;
+                    self.info = soft;
+                    self.mediacodec_fail_count = 0;
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        let is_mc = self.info.name.contains("mediacodec");
+        #[cfg(target_os = "android")]
+        let info_format = self.info.format;
         match self.decoder.decode(data) {
-            Ok(v) => Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect()),
-            Err(e) => Err(anyhow!(e)),
+            Ok(v) => {
+                #[cfg(target_os = "android")]
+                if is_mc && !v.is_empty() {
+                    self.mediacodec_fail_count = 0;
+                }
+                Ok(v.iter().map(|f| HwRamDecoderImage { frame: f }).collect())
+            }
+            Err(e) => {
+                #[cfg(target_os = "android")]
+                if is_mc {
+                    self.mediacodec_fail_count = self.mediacodec_fail_count.saturating_add(1);
+                    if self.mediacodec_fail_count >= 4 {
+                        disable_android_hw_decode(info_format);
+                    }
+                }
+                Err(anyhow!(e))
+            }
         }
     }
 }
@@ -553,6 +645,7 @@ impl HwCodecConfig {
                 },
             ];
             let mut e = vec![];
+            let mut d = vec![];
             if let Some(info) = info {
                 ts.iter().for_each(|t| {
                     let codecs: Vec<_> = info
@@ -591,11 +684,30 @@ impl HwCodecConfig {
                             priority: 0,
                         });
                     }
+                    // 定制：接入 Android FFmpeg MediaCodec 硬件解码（运行期失败自动回退软解）。
+                    if !is_android_hw_decode_disabled(t.data_format) {
+                        let has_hw_dec = info.codecs.iter().any(|c| {
+                            !c.is_encoder
+                                && c.mime_type.as_str() == get_mime_type(t.data_format)
+                                && c.nv12
+                                && c.hw == Some(true)
+                        });
+                        if has_hw_dec {
+                            d.push(CodecInfo {
+                                name: format!("{}_mediacodec", t.name_prefix),
+                                mc_name: None,
+                                format: t.data_format,
+                                hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+                                priority: 0,
+                            });
+                        }
+                    }
                 });
             }
-            log::debug!("e: {e:?}");
+            log::debug!("e: {e:?}, d: {d:?}");
             HwCodecConfig {
                 ram_encode: e,
+                ram_decode: d,
                 ..Default::default()
             }
         }
@@ -647,6 +759,23 @@ impl HwCodecConfig {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn already_set() -> bool {
         CONFIG_SET_BY_IPC.lock().unwrap().clone()
+    }
+
+    pub fn disable_encoder(name: &str) {
+        log::info!("disable hw ram encoder: {name}");
+        #[cfg(target_os = "android")]
+        {
+            let _ = name;
+            crate::android::ffi::clear_codec_info();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut c = CONFIG.lock().unwrap();
+            if let Some(c) = c.as_mut() {
+                c.ram_encode.retain(|e| e.name != name);
+            }
+        }
+        crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
     }
 
     pub fn clear(vram: bool, encode: bool) {

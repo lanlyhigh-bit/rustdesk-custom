@@ -1267,7 +1267,7 @@ pub fn active_session_user_desktop_dir() -> Option<PathBuf> {
     if n == 0 {
         return None;
     }
-    let username = String::from_utf16_lossy(&buff[..n as usize])
+    let username = String::from_utf16_lossy(&buff[..(n as usize / 2).min(buff.len())])
         .trim_end_matches('\0')
         .to_owned();
     if username.is_empty() {

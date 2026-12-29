@@ -1801,7 +1801,11 @@ impl VideoHandler {
                     self.fail_counter = 0;
                 } else {
                     if self.fail_counter < usize::MAX {
-                        if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
+                        // Android MediaCodec 异步解码管线首 1~3 帧可能返回 EAGAIN 预热，不一步拉满失败计数。
+                        if self.first_frame
+                            && !cfg!(target_os = "android")
+                            && self.fail_counter < MAX_DECODE_FAIL_COUNTER
+                        {
                             log::error!("decode first frame failed");
                             self.fail_counter = MAX_DECODE_FAIL_COUNTER;
                         } else {

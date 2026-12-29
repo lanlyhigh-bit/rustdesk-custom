@@ -1366,6 +1366,10 @@ async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u
     Ok((status, text))
 }
 
+/// 开源版 hbbs 不支持 `:21116` HTTP TCP 代理，检测到连接无响应关闭后进程内缓存跳过，避免每次 HTTP 超时再白耗 5 秒。
+static TCP_PROXY_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Try `http_fn` first; on connection failure or 5xx, fall back to `tcp_fn`
 /// if the URL is eligible. 4xx responses are returned as-is.
 async fn with_tcp_proxy_fallback<HttpFut, TcpFut>(
@@ -1388,7 +1392,10 @@ where
         Ok((status, _)) => *status >= 500,
     };
 
-    if should_fallback && can_fallback_to_raw_tcp(url) {
+    if should_fallback
+        && !TCP_PROXY_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+        && can_fallback_to_raw_tcp(url)
+    {
         log::warn!(
             "HTTP {} to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
             method,
@@ -1401,6 +1408,12 @@ where
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
             Err(tcp_err) => {
+                if tcp_err
+                    .to_string()
+                    .contains("TCP proxy connection closed without response")
+                {
+                    TCP_PROXY_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 log::warn!("TCP proxy fallback also failed: {:?}", tcp_err);
             }
         }
@@ -1458,7 +1471,10 @@ pub async fn post_request_with_status(
         Err(_) => true,
         Ok((status, _)) => *status >= 500,
     };
-    if should_fallback && can_fallback_to_raw_tcp(&url) {
+    if should_fallback
+        && !TCP_PROXY_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+        && can_fallback_to_raw_tcp(&url)
+    {
         log::warn!(
             "HTTP POST to {} failed or 5xx (result: {:?}), trying TCP proxy fallback",
             tcp_proxy_log_target(&url),
@@ -1470,6 +1486,12 @@ pub async fn post_request_with_status(
         match post_request_via_tcp_proxy_status(&url, &body, header).await {
             Ok(resp) => return Ok(resp),
             Err(tcp_err) => {
+                if tcp_err
+                    .to_string()
+                    .contains("TCP proxy connection closed without response")
+                {
+                    TCP_PROXY_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 log::warn!("TCP proxy fallback also failed: {:?}", tcp_err);
             }
         }

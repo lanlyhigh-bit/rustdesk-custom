@@ -659,22 +659,23 @@ impl RendezvousMediator {
         match Self::start_udp(server, host).await {
             Err(err) if err.to_string().contains(ERR_UDP_FALLBACK) => {
                 crate::net_target::clear_cache();
-                // 定制：从没成功过 ⇒ 判定 UDP 被拦，永久走 TCP，避免周期性自断；
-                // 成功过 ⇒ 多半是换网 / 地址轮换的临时状态，指数退避后再试。
-                if !UDP_EVER_OK.load(Ordering::SeqCst) {
-                    UDP_RETRY_AT.store(i64::MAX, Ordering::SeqCst);
-                    log::warn!("{err}; udp never worked in this process, staying on tcp");
+                // 定制：即使首次 UDP 尚未成功（如开机 Wi-Fi 未就绪或瞬时丢包），也不永久锁死 TCP，
+                // 改为较长间隔（5 分钟起）指数退避重试，避免被控端永久丧失 UDP 打洞能力。
+                let base_delay = if UDP_EVER_OK.load(Ordering::SeqCst) {
+                    UDP_RETRY_BASE_MS
                 } else {
-                    let delay = UDP_RETRY_DELAY
-                        .load(Ordering::SeqCst)
-                        .clamp(UDP_RETRY_BASE_MS, UDP_RETRY_MAX_MS);
-                    UDP_RETRY_DELAY.store(
-                        (delay * 2).clamp(UDP_RETRY_BASE_MS, UDP_RETRY_MAX_MS),
-                        Ordering::SeqCst,
-                    );
-                    UDP_RETRY_AT.store(get_time() + delay, Ordering::SeqCst);
-                    log::warn!("{err}; using tcp for now, retry udp in {}s", delay / 1000);
-                }
+                    UDP_RETRY_BASE_MS * 5
+                };
+                let delay = UDP_RETRY_DELAY
+                    .load(Ordering::SeqCst)
+                    .max(base_delay)
+                    .clamp(base_delay, UDP_RETRY_MAX_MS);
+                UDP_RETRY_DELAY.store(
+                    (delay * 2).clamp(base_delay, UDP_RETRY_MAX_MS),
+                    Ordering::SeqCst,
+                );
+                UDP_RETRY_AT.store(get_time() + delay, Ordering::SeqCst);
+                log::warn!("{err}; using tcp for now, retry udp in {}s", delay / 1000);
                 Err(err)
             }
             other => other,
@@ -914,8 +915,12 @@ impl RendezvousMediator {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let bytes = msg_out.write_to_bytes()?;
+        let same_family = socket.local_addr().is_ipv4() == peer_addr.is_ipv4();
         socket.send_raw(bytes).await?;
-        crate::accept_connection(server.clone(), socket, peer_addr, true, meta).await;
+        // 跨协议族（如 IPv4 局域网对端连全局 IPv6 监听口）必然无法建连，省去 18 秒空挂监听与超时告警。
+        if same_family {
+            crate::accept_connection(server.clone(), socket, peer_addr, true, meta).await;
+        }
         Ok(())
     }
 

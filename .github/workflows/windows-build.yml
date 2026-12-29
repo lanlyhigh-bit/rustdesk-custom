@@ -187,12 +187,15 @@ jobs:
           }
           if (-not $packer) { Write-Error "rustdesk-portable-packer.exe not found"; exit 1 }
           Write-Host "PACKER=$packer"
+          $ver = (Select-String -Path "$ws\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $ver) { $ver = "custom" }
+          $outExe = "$ws\dist\RustDesk-$ver-windows-x86_64-portable.exe"
           New-Item -ItemType Directory -Force -Path "$ws\dist" | Out-Null
-          Copy-Item -Force $packer "$ws\dist\RustDesk-custom-x86_64-portable.exe"
-          Get-Item "$ws\dist\RustDesk-custom-x86_64-portable.exe" | Select-Object FullName, Length
+          Copy-Item -Force $packer $outExe
+          Get-Item $outExe | Select-Object FullName, Length
 
       - name: Upload portable single exe
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-custom-windows-x86_64-portable-exe
-          path: dist/RustDesk-custom-x86_64-portable.exe
+          path: dist/RustDesk-*-windows-x86_64-portable.exe

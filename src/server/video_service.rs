@@ -670,10 +670,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         )?;
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                // 若分辨率已变化，try_broadcast_display_changed 会立即返回 Err("SWITCH") 触发重建。
+                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            // 视频服务刚创建尚未发过首帧且分辨率未变时，跳过 PeerInfo 带来的冗余首次重建，直接出首帧。
+            if first_frame {
+                sp.set_option_bool(OPTION_REFRESH, false);
+            } else {
+                log::info!("switch to refresh");
+                bail!("SWITCH");
+            }
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -1000,15 +1006,30 @@ fn get_encoder_config(
                 });
             }
             #[cfg(feature = "hwcodec")]
-            if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
-                return EncoderCfg::HWRAM(HwRamEncoderConfig {
-                    name: hw.name,
-                    mc_name: hw.mc_name,
-                    width: c.width,
-                    height: c.height,
-                    quality,
-                    keyframe_interval,
-                });
+            {
+                // 定制：Apple Silicon 上 h264_videotoolbox 在 4K 下易预热超限失败，
+                // 超过 2560x1600 时优先选用原生支持 4K 的 hevc_videotoolbox，1080p/2K 继续走 H264。
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let hw_format = if negotiated_codec == CodecFormat::H264
+                    && (c.width > 2560 || c.height > 1600)
+                    && HwRamEncoder::try_get(CodecFormat::H265).is_some()
+                {
+                    CodecFormat::H265
+                } else {
+                    negotiated_codec
+                };
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let hw_format = negotiated_codec;
+                if let Some(hw) = HwRamEncoder::try_get(hw_format) {
+                    return EncoderCfg::HWRAM(HwRamEncoderConfig {
+                        name: hw.name,
+                        mc_name: hw.mc_name,
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        keyframe_interval,
+                    });
+                }
             }
             EncoderCfg::VPX(VpxEncoderConfig {
                 width: c.width as _,
@@ -1183,7 +1204,9 @@ fn handle_one_frame(
             if !cfg!(target_os = "android") {
                 log::error!("encode fail: {e:?}, times: {}", *encode_fail_counter,);
             }
-            let max_fail_times = if cfg!(target_os = "android") && encoder.is_hardware() {
+            let max_fail_times = if (cfg!(target_os = "android") || cfg!(target_os = "macos"))
+                && encoder.is_hardware()
+            {
                 9
             } else {
                 3
