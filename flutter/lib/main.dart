@@ -306,7 +306,9 @@ bool _isCmReadyToShow = false;
 showCmWindow({bool isStartup = false}) async {
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
+        isMainWindow: isMacOS,
+        size: kConnectionManagerWindowSizeClosedChat,
+        alwaysOnTop: true);
     await windowManager.waitUntilReadyToShow(windowOptions, null);
     if (isMacOS) {
       // 显式保持常规 Dock 策略（覆盖 Info.plist 的 LSUIElement），使 3 秒自动最小化后仍稳稳停留在 Dock 可见、可点回断开
@@ -324,11 +326,16 @@ showCmWindow({bool isStartup = false}) async {
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 1) {
+    final isMinimized = isMacOS ? await windowManager.isMinimized() : false;
+    if (await windowManager.getOpacity() != 1 || isMinimized) {
       if (isMacOS) {
         await windowManager.setSkipTaskbar(false);
+        if (isMinimized) {
+          await windowManager.restore();
+        }
       }
       await windowManager.setOpacity(1);
+      await windowManager.show();
       await windowManager.focus();
       if (!isMacOS) {
         await windowManager.minimize(); //needed
@@ -343,18 +350,23 @@ showCmWindow({bool isStartup = false}) async {
 hideCmWindow({bool isStartup = false}) async {
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
-        size: kConnectionManagerWindowSizeClosedChat);
+        isMainWindow: isMacOS, size: kConnectionManagerWindowSizeClosedChat);
     windowManager.setOpacity(0);
     await windowManager.waitUntilReadyToShow(windowOptions, null);
     bind.mainHideDock();
-    await windowManager.minimize();
+    if (!isMacOS) {
+      await windowManager.minimize();
+    }
     await windowManager.hide();
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
     if (await windowManager.getOpacity() != 0) {
       await windowManager.setOpacity(0);
       bind.mainHideDock();
-      await windowManager.minimize();
+      // macOS 隐藏窗口直接 orderOut，避免在透明度为 0 时调用 minimize 向 Dock 写入全透明空白缩略图
+      if (!isMacOS) {
+        await windowManager.minimize();
+      }
       await windowManager.hide();
     }
   }

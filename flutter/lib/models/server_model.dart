@@ -163,14 +163,17 @@ class ServerModel with ChangeNotifier {
           updateClientState(res);
         } else {
           if (_clients.isEmpty) {
-            hideCmWindow();
+            // 避免刚启动、首个连接尚未同步完的瞬间误隐藏窗口导致闪烁或透明缩略图
+            if (!isMacOS || _zeroClientLengthCounter >= 2) {
+              hideCmWindow();
+            }
             if (_zeroClientLengthCounter++ == 12) {
               // 6 second
               windowManager.close();
             }
           } else {
             _zeroClientLengthCounter = 0;
-            if (!hideCm) showCmWindow();
+            if (!hideCm && !isMacOS) showCmWindow();
           }
         }
       }
