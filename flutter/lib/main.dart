@@ -308,7 +308,12 @@ showCmWindow({bool isStartup = false}) async {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
     await windowManager.waitUntilReadyToShow(windowOptions, null);
-    bind.mainHideDock();
+    if (isMacOS) {
+      // 显式保持常规 Dock 策略（覆盖 Info.plist 的 LSUIElement），使 3 秒自动最小化后仍稳稳停留在 Dock 可见、可点回断开
+      await windowManager.setSkipTaskbar(false);
+    } else {
+      bind.mainHideDock();
+    }
     await Future.wait([
       windowManager.show(),
       windowManager.focus(),
@@ -320,9 +325,14 @@ showCmWindow({bool isStartup = false}) async {
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
     if (await windowManager.getOpacity() != 1) {
+      if (isMacOS) {
+        await windowManager.setSkipTaskbar(false);
+      }
       await windowManager.setOpacity(1);
       await windowManager.focus();
-      await windowManager.minimize(); //needed
+      if (!isMacOS) {
+        await windowManager.minimize(); //needed
+      }
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
       windowOnTop(null);

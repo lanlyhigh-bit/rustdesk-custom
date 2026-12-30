@@ -10,6 +10,21 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
     
+    override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // 点击 --cm 进程的 Dock 图标时直接还原并置顶连接管理窗口
+        if CommandLine.arguments.contains("--cm") {
+            for win in sender.windows {
+                if win.isMiniaturized {
+                    win.deminiaturize(nil)
+                }
+                win.makeKeyAndOrderFront(nil)
+            }
+            sender.activate(ignoringOtherApps: true)
+            return false
+        }
+        return true
+    }
+
     override func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
         if (launched) {
             handle_applicationShouldOpenUntitledFile();
