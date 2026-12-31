@@ -31,7 +31,7 @@ delay:
 pub const FPS: u32 = 60;
 pub const MIN_FPS: u32 = 1;
 pub const MAX_FPS: u32 = 120;
-pub const INIT_FPS: u32 = 30;
+pub const INIT_FPS: u32 = 60;
 
 // Bitrate ratio constants for different quality levels
 const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
@@ -271,19 +271,19 @@ impl VideoQoS {
             // Adaptive FPS adjustment based on network delay:
             if avg_delay < 50 {
                 user.delay.quick_increase_fps_count += 1;
-                let mut step = if fps < normal_fps { 1 } else { 0 };
-                if user.delay.quick_increase_fps_count >= 3 {
-                    // After 3 consecutive good samples, increase more aggressively
+                let mut step = if fps < normal_fps { 2 } else { 0 };
+                if user.delay.quick_increase_fps_count >= 2 {
+                    // 低延迟下加快帧率回升，避免滑动后偶发降帧长时间回不去满帧
                     user.delay.quick_increase_fps_count = 0;
-                    step = 5;
+                    step = 10;
                 }
                 fps = min_fps.max(fps + step);
             } else if avg_delay < 100 {
                 let step = if avg_delay < old_avg_delay {
                     if fps < normal_fps {
-                        1
+                        2
                     } else {
-                        0
+                        5
                     }
                 } else {
                     0

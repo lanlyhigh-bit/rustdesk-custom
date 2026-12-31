@@ -1261,9 +1261,10 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
-        // 定制：自建低延迟中继下不对帧率额外打 8 折，统一按解码能力的 90% 留出队列余量。
+        // 定制：自建低延迟中继下不对帧率额外打 8 折，解码能力直接对齐目标上限；
+        // 放宽滑动瞬时排队阈值（len > 3 才降帧）并加快空闲回升（1~2s 恢复），避免双指滑动时把服务端砍回 23~30fps。
         let _ = direct;
-        let mut limited_fps = min_decode_fps * 9 / 10;
+        let mut limited_fps = min_decode_fps;
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
         }
@@ -1278,17 +1279,17 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if (len > 3 && last_auto_fps > limited_fps) || len > std::cmp::max(4, decode_fps / 2) {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
-            if len <= 1 {
+            if len <= 2 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                if ctl.idle_counter >= 2 && last_auto_fps < limited_fps {
                     return Some(true);
                 }
             }
-            if len > 1 {
+            if len > 2 {
                 ctl.idle_counter = 0;
             }
             None
@@ -1297,10 +1298,19 @@ impl<T: InvokeUiSession> Remote<T> {
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
         if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
+            // 首次同步且当前未排队时，不因首帧冷启动预热抖动压低远端帧率
+            let mut auto_fps = if last_auto_fps.is_none() && !should_decrease && max_queue_len <= 3 {
+                limited_fps.max(custom_fps.min(60))
+            } else if should_decrease {
+                (limited_fps * 9 / 10).max(15)
+            } else {
+                limited_fps
+            };
             if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
+                auto_fps = (limited_fps / 2).max(10);
+            }
+            if auto_fps > custom_fps {
+                auto_fps = custom_fps;
             }
             if auto_fps < 1 {
                 auto_fps = 1;
