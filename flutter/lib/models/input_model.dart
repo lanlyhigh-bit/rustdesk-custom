@@ -1299,8 +1299,8 @@ class InputModel {
     if (platform == kPeerPlatformMacOS) {
       final pi = ffi?.ffiModel.pi;
       final peerScale = pi != null ? pi.scaleOfDisplay(pi.currentDisplay) : 1.0;
-      // 兼顾 1080p 横竖屏跟手度与精读可控性（上限 2.3，配合默认 scrollSpeed=0.75 约 1.72 px/dp）
-      return (0.85 / (canvasScale * peerScale)).clamp(0.6, 2.3);
+      // 贴近 1:1 视觉跟手，100% 档位自然跟手、75% 偏稳、150%~250% 可满足长页快速翻阅
+      return (1.0 / (canvasScale * peerScale)).clamp(0.8, 3.8);
     }
     return (1.8 / canvasScale).clamp(1.8, 11.0);
   }

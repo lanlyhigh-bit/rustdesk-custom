@@ -300,7 +300,7 @@ const String kScrollGestureThreeFinger = 'threeFinger';
 const String kKeyScrollSpeed = 'scroll-speed';
 const double kMinScrollSpeed = 0.25;
 const double kDefaultScrollSpeed = 0.75;
-const double kMaxScrollSpeed = 1.50;
+const double kMaxScrollSpeed = 2.50;
 
 /// The speed steps offered for [kKeyScrollSpeed], as the raw option strings.
 ///
@@ -313,6 +313,9 @@ const List<String> kScrollSpeedOptions = [
   '1.00',
   '1.25',
   '1.50',
+  '1.75',
+  '2.00',
+  '2.50',
 ];
 
 /// The speed given by a raw option value, falling back to the default when the
