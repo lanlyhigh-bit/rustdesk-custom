@@ -173,7 +173,7 @@ class ServerModel with ChangeNotifier {
             }
           } else {
             _zeroClientLengthCounter = 0;
-            if (!hideCm && !isMacOS) showCmWindow();
+            if (!hideCm) showCmWindow();
           }
         }
       }

@@ -314,6 +314,12 @@ impl Client {
             }
         };
 
+        // 并行预热本地硬编解码缓存，避免建连成功后在 io_loop 首包阶段同步读盘/校验 GPU 签名阻塞 ~120ms。
+        #[cfg(all(feature = "hwcodec", any(windows, target_os = "macos")))]
+        tokio::task::spawn_blocking(|| {
+            let _ = scrap::hwcodec::HwCodecConfig::get();
+        });
+
         if crate::get_ipv6_punch_enabled() {
             // 定制：纯 IPv6 环境下冷启动首连或切网后需要等探测完成拿到本机 v6 源地址，
             // 同时限制最多等 500ms（正常本地路由选择仅 5-20ms），超时则放行让后台继续刷新缓存。
@@ -326,10 +332,11 @@ impl Client {
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
+        let skip_udp_probe = should_skip_udp_nat_probe(&rendezvous_server);
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if crate::get_udp_punch_enabled() && !interface.is_force_relay() && !skip_udp_probe {
             let udp_target = crate::net_target::pick_reachable(&rendezvous_server).await;
             if let Ok((socket, addr)) = new_direct_udp_for(&udp_target).await {
                 let udp_port = Arc::new(Mutex::new(0));
@@ -450,6 +457,7 @@ impl Client {
             log::warn!("key is not the rendezvous server public key, skip secure_tcp; set hbbs -k _ and use id_ed25519.pub as key");
         }
         let has_udp_probe = udp.1.is_some();
+        let udp_wait_start = Instant::now();
         if key_is_server_pk
             && !key.is_empty()
             && (!token.is_empty() || !switch_code.is_empty())
@@ -459,19 +467,18 @@ impl Client {
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
         }
         if let Some(udp) = udp.1.as_ref() {
-            // 给 UDP NAT 探测留足 80~120ms 窗口（收到端口后立即退出，不拖慢局域网），
-            // 避免 0.5*RTT 在低延迟网络下只有几毫秒导致 UDP 打洞恒败。
+            // 给 UDP NAT 探测留足 80~120ms 总窗口（计入 secure_tcp 已耗时，收到端口后立即退出），
+            // 避免 0.5*RTT 在低延迟网络下只有几毫秒导致 UDP 打洞恒败，也避免额外叠加等待。
             let udp_wait = (rtt * 2).clamp(
                 std::time::Duration::from_millis(80),
                 std::time::Duration::from_millis(120),
             );
-            let tm = Instant::now();
             loop {
                 let port = *udp.lock().unwrap();
                 if port > 0 {
                     break;
                 }
-                if tm.elapsed() >= udp_wait {
+                if udp_wait_start.elapsed() >= udp_wait {
                     break;
                 }
                 hbb_common::sleep(0.001).await;
@@ -482,6 +489,9 @@ impl Client {
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
         // Client::_start 已并行发起纯 TCP 竞速分支，UDP 探测失败时直接退出，不再重复发起第二条 TCP 打洞与中继。
         if has_udp_probe && udp_nat_port == 0 {
+            if !crate::is_public(&rendezvous_server) {
+                mark_udp_nat_probe_unsupported();
+            }
             bail!("UDP NAT test failed, skip duplicate TCP punch");
         }
         let mut msg_out = RendezvousMessage::new();
@@ -778,23 +788,22 @@ impl Client {
         }
         // Run all connection attempts concurrently, return the first successful one
         let mut direct_fut = select_ok(connect_futures);
-        // 定制（2026-11-24 / 2026-12-27）：直连先跑 RELAY_HEAD_START_MS，还没通就并发
-        // 申请中继，谁先通用谁。自建 hbbr 在本地局域网时 RTT 仅 ~3ms，300ms 过短会把
-        // 正常的公网 IPv6 直连（含对端唤醒/握手约 350–800ms）抢杀成中继；放宽到 800ms，
-        // 既保护公网 P2P 直连，直连不通时仍比 2s 超时省掉 1.2s 空等。
-        const RELAY_HEAD_START_MS: u64 = 800;
+        // 定制（2026-11-24 / 2026-12-27 / 2027-01-01）：首次直连保留 800ms 保护跨网 IPv6 P2P；
+        // 对同一目标已发生过直连失败（如蜂窝 5G 入站防火墙丢 SYN）时，收紧至 250ms 提前并发中继，
+        // 直连若通仍优先，不通立省 550ms。
+        let relay_head_start_ms: u64 = if direct_failures > 0 { 250 } else { 800 };
         let race_relay = !relay_server.is_empty()
             && !interface.is_force_relay()
             && !is_local
-            && connect_timeout > RELAY_HEAD_START_MS;
+            && connect_timeout > relay_head_start_ms;
         let mut relay_task: Option<tokio::task::JoinHandle<ResultType<Stream>>> = None;
         let mut relay_won: Option<Stream> = None;
         let mut racing_relay_err: Option<hbb_common::anyhow::Error> = None;
         let direct_res = if race_relay {
-            match timeout(RELAY_HEAD_START_MS, &mut direct_fut).await {
+            match timeout(relay_head_start_ms, &mut direct_fut).await {
                 Ok(res) => res,
                 Err(_) => {
-                    log::info!("direct not ready in {RELAY_HEAD_START_MS}ms, race relay");
+                    log::info!("direct not ready in {relay_head_start_ms}ms, race relay");
                     let peer_id_owned = peer_id.to_owned();
                     let relay_server_owned = relay_server.to_owned();
                     let rendezvous_server_owned = rendezvous_server.to_owned();
@@ -4475,6 +4484,33 @@ pub mod peer_online {
             .await;
         }
     }
+}
+
+static UDP_NAT_PROBE_SKIP_UNTIL: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn should_skip_udp_nat_probe(rendezvous_server: &str) -> bool {
+    if crate::is_public(rendezvous_server) {
+        return false;
+    }
+    let until = UDP_NAT_PROBE_SKIP_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
+    if until <= 0 {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    now < until
+}
+
+fn mark_udp_nat_probe_unsupported() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // 开源 hbbs 的 21116 UDP 不响应 TestNatRequest，5 分钟内直接走单条 TCP 打洞避免无效 100ms 探测与重复连接。
+    UDP_NAT_PROBE_SKIP_UNTIL.store(now + 300, std::sync::atomic::Ordering::Relaxed);
 }
 
 async fn test_udp_uat(

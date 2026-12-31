@@ -542,8 +542,9 @@ class _RawTouchGestureDetectorRegionState
 
   /// Sends gesture scroll proportionally to finger travel (see
   /// [InputModel.gestureScroll]); speed follows [inputModel.scrollSpeed].
-  void _accumulateGestureScroll(double dy, {bool twoFinger = false}) {
-    inputModel.gestureScroll(dy, twoFinger: twoFinger);
+  void _accumulateGestureScroll(double dy,
+      {double dx = 0.0, bool twoFinger = false}) {
+    inputModel.gestureScroll(dy, fingerDx: dx, twoFinger: twoFinger);
   }
 
   // Two-finger vertical scroll (mobile). Disabled when the peer is an Android
@@ -574,13 +575,17 @@ class _RawTouchGestureDetectorRegionState
   onTwoFingerScrollUpdate(DragUpdateDetails d) async {
     if (isNotTouchBasedDevice()) return;
     if (ffi.ffiModel.isPeerAndroid) return;
-    _accumulateGestureScroll(d.delta.dy, twoFinger: true);
+    _accumulateGestureScroll(d.delta.dy, dx: d.delta.dx, twoFinger: true);
   }
 
   onTwoFingerScrollEnd(DragEndDetails d) async {
     if (isNotTouchBasedDevice()) return;
     if (ffi.ffiModel.isPeerAndroid) return;
-    inputModel.endGestureScroll(d.velocity.pixelsPerSecond.dy, twoFinger: true);
+    inputModel.endGestureScroll(
+      d.velocity.pixelsPerSecond.dy,
+      velocityX: d.velocity.pixelsPerSecond.dx,
+      twoFinger: true,
+    );
   }
 
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
@@ -650,6 +655,8 @@ class _RawTouchGestureDetectorRegionState
           ..onTwoFingerScaleEnd = onTwoFingerScaleEnd
           ..twoFingerScrollEnabled = inputModel.isScrollGestureTwoFinger
           ..canvasLocked = canvasLocked
+          ..allowTwoFingerHorizontalScroll =
+              canvasLocked || ffi.canvasModel.scale <= 1.02
           ..onTwoFingerScrollStart = onTwoFingerScrollStart
           ..onTwoFingerScrollUpdate = onTwoFingerScrollUpdate
           ..onTwoFingerScrollEnd = onTwoFingerScrollEnd

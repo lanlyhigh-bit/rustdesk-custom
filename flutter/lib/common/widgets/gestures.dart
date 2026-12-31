@@ -63,13 +63,18 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
   bool twoFingerScrollEnabled = true;
   // 画布锁定时无需区分缩放/平移，双指落屏直接 0 死区进入远端滚动。
   bool canvasLocked = false;
+  // 画布锁定或未放大（1.0x）时允许双指横向滚动远端（否则横向保留给本地画布平移）。
+  bool allowTwoFingerHorizontalScroll = false;
 
   // Pending-state accumulators for two-finger discrimination.
   double _twoFingerStartScale = 1.0;
   double _twoFingerCommittedBaseScale = 1.0;
   double _twoFingerCumDx = 0.0;
   double _twoFingerCumDy = 0.0;
+  int? _twoFingerPendingStartUs;
   // 判定期攒下的位移，进入滚动后按固定步长匀速分帧释放，保证总量守恒且每帧线性。
+  double _twoFingerScrollCarryRemainingX = 0.0;
+  double _twoFingerScrollCarryStepX = 0.0;
   double _twoFingerScrollCarryRemaining = 0.0;
   double _twoFingerScrollCarryStep = 0.0;
   int _twoFingerScrollCarryFramesLeft = 0;
@@ -78,6 +83,7 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
   // 仅基于 pointerCount >= 2 的真实双指帧估算离手速度（px/s），避免一指先抬时
   // 焦点跳变污染惯性滚动方向与速度。
   int? _lastTwoFingerScrollUs;
+  double _twoFingerScrollVelocityX = 0.0;
   double _twoFingerScrollVelocityY = 0.0;
 
   // threeFingerVerticalDrag
@@ -132,16 +138,25 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
               final details = _getDragUpdateDetails(d);
               _lastTwoFingerGlobalPos = details.globalPosition;
               _lastTwoFingerLocalPos = details.localPosition;
-              _recordTwoFingerScrollVelocity(details.delta.dy);
-              var dy = details.delta.dy;
+              final filtered = _filterTwoFingerScrollDelta(details.delta);
+              _recordTwoFingerScrollVelocity(filtered.dx, filtered.dy);
+              var dx = filtered.dx;
+              var dy = filtered.dy;
               if (_twoFingerScrollCarryFramesLeft > 0) {
                 _twoFingerScrollCarryFramesLeft--;
-                final frame = _twoFingerScrollCarryFramesLeft == 0
+                final frameX = _twoFingerScrollCarryFramesLeft == 0
+                    ? _twoFingerScrollCarryRemainingX
+                    : _twoFingerScrollCarryStepX;
+                final frameY = _twoFingerScrollCarryFramesLeft == 0
                     ? _twoFingerScrollCarryRemaining
                     : _twoFingerScrollCarryStep;
-                dy += frame;
-                _twoFingerScrollCarryRemaining -= frame;
+                dx += frameX;
+                dy += frameY;
+                _twoFingerScrollCarryRemainingX -= frameX;
+                _twoFingerScrollCarryRemaining -= frameY;
                 if (_twoFingerScrollCarryFramesLeft == 0) {
+                  _twoFingerScrollCarryRemainingX = 0.0;
+                  _twoFingerScrollCarryStepX = 0.0;
                   _twoFingerScrollCarryRemaining = 0.0;
                   _twoFingerScrollCarryStep = 0.0;
                 }
@@ -149,7 +164,7 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
               onTwoFingerScrollUpdate!(DragUpdateDetails(
                   globalPosition: details.globalPosition,
                   localPosition: details.localPosition,
-                  delta: Offset(0, dy)));
+                  delta: Offset(dx, dy)));
             }
             break;
           case GestureState.twoFingerScale:
@@ -187,23 +202,25 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
         case GestureState.twoFingerScroll:
           debugPrint("TwoFingerState.scroll onEnd");
           if (_twoFingerScrollCarryFramesLeft > 0 &&
-              _twoFingerScrollCarryRemaining != 0.0 &&
+              (_twoFingerScrollCarryRemaining != 0.0 ||
+                  _twoFingerScrollCarryRemainingX != 0.0) &&
               onTwoFingerScrollUpdate != null) {
-            final remaining = _twoFingerScrollCarryRemaining;
+            final remainingX = _twoFingerScrollCarryRemainingX;
+            final remainingY = _twoFingerScrollCarryRemaining;
             _resetTwoFingerScrollCarry();
             onTwoFingerScrollUpdate!(DragUpdateDetails(
                 globalPosition: _lastTwoFingerGlobalPos,
                 localPosition: _lastTwoFingerLocalPos,
-                delta: Offset(0, remaining)));
+                delta: Offset(remainingX, remainingY)));
           } else {
             _resetTwoFingerScrollCarry();
           }
-          final scrollEndVelocity = _resolveTwoFingerScrollEndVelocity(d);
+          final scrollEndVelocity = _resolveTwoFingerScrollEndVelocity();
           _resetTwoFingerScrollVelocity();
           if (onTwoFingerScrollEnd != null) {
             onTwoFingerScrollEnd!(DragEndDetails(
-                velocity: Velocity(pixelsPerSecond: Offset(0, scrollEndVelocity)),
-                primaryVelocity: scrollEndVelocity));
+                velocity: Velocity(pixelsPerSecond: scrollEndVelocity),
+                primaryVelocity: scrollEndVelocity.dy));
           }
           break;
         case GestureState.twoFingerScale:
@@ -279,6 +296,8 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
   }
 
   void _resetTwoFingerScrollCarry() {
+    _twoFingerScrollCarryRemainingX = 0.0;
+    _twoFingerScrollCarryStepX = 0.0;
     _twoFingerScrollCarryRemaining = 0.0;
     _twoFingerScrollCarryStep = 0.0;
     _twoFingerScrollCarryFramesLeft = 0;
@@ -286,10 +305,27 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
 
   void _resetTwoFingerScrollVelocity() {
     _lastTwoFingerScrollUs = null;
+    _twoFingerPendingStartUs = null;
+    _twoFingerScrollVelocityX = 0.0;
     _twoFingerScrollVelocityY = 0.0;
   }
 
-  void _recordTwoFingerScrollVelocity(double dy) {
+  Offset _filterTwoFingerScrollDelta(Offset delta) {
+    if (!allowTwoFingerHorizontalScroll) {
+      return Offset(0, delta.dy);
+    }
+    final absDx = delta.dx.abs();
+    final absDy = delta.dy.abs();
+    if (absDy >= absDx * kTwoFingerDirectionRatio) {
+      return Offset(0, delta.dy);
+    }
+    if (absDx >= absDy * kTwoFingerDirectionRatio) {
+      return Offset(delta.dx, 0);
+    }
+    return delta;
+  }
+
+  void _recordTwoFingerScrollVelocity(double dx, double dy) {
     final nowUs = DateTime.now().microsecondsSinceEpoch;
     final prevUs = _lastTwoFingerScrollUs;
     _lastTwoFingerScrollUs = nowUs;
@@ -297,29 +333,33 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
     final dtUs = nowUs - prevUs;
     if (dtUs <= 0 || dtUs > 150000) {
       // 间隔过长（手指曾停顿）时重置速度，避免陈旧惯性残留。
+      _twoFingerScrollVelocityX = 0.0;
       _twoFingerScrollVelocityY = 0.0;
       return;
     }
+    final instantVx = dx * 1000000.0 / dtUs;
     final instantVy = dy * 1000000.0 / dtUs;
     // 指数平滑消除单帧抖动。
+    _twoFingerScrollVelocityX = _twoFingerScrollVelocityX == 0.0
+        ? instantVx
+        : _twoFingerScrollVelocityX * 0.45 + instantVx * 0.55;
     _twoFingerScrollVelocityY = _twoFingerScrollVelocityY == 0.0
         ? instantVy
         : _twoFingerScrollVelocityY * 0.45 + instantVy * 0.55;
   }
 
-  double _resolveTwoFingerScrollEndVelocity(ScaleEndDetails d) {
+  Offset _resolveTwoFingerScrollEndVelocity() {
     final lastUs = _lastTwoFingerScrollUs;
     if (lastUs != null) {
       final staleUs = DateTime.now().microsecondsSinceEpoch - lastUs;
       if (staleUs > 120000) {
         // 抬手前手指已停住超过 120ms，不触发惯性。
-        return 0.0;
+        return Offset.zero;
       }
-      if (_twoFingerScrollVelocityY != 0.0) {
-        return _twoFingerScrollVelocityY;
-      }
+      return Offset(_twoFingerScrollVelocityX, _twoFingerScrollVelocityY);
     }
-    return d.velocity.pixelsPerSecond.dy;
+    // 绝不回退到未过滤的 ScaleEndDetails.velocity，防止双指不同步离屏时的单指焦点跳变产生假速度尖峰。
+    return Offset.zero;
   }
 
   ScaleUpdateDetails _normalizeTwoFingerScaleDetails(ScaleUpdateDetails d) {
@@ -364,7 +404,45 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
     _twoFingerStartScale = d.scale;
     _twoFingerCumDx = 0.0;
     _twoFingerCumDy = 0.0;
+    _twoFingerPendingStartUs = DateTime.now().microsecondsSinceEpoch;
     debugPrint("start twoFingerPending");
+  }
+
+  void _commitTwoFingerScroll(ScaleUpdateDetails d, double cumDx, double cumDy) {
+    _currentState = GestureState.twoFingerScroll;
+    if (onTwoFingerScrollStart != null) {
+      onTwoFingerScrollStart!(DragStartDetails(
+          localPosition: d.localFocalPoint, globalPosition: d.focalPoint));
+    }
+    // 判定当帧立即吐出首份 carry 并触发首次滚动回调，消除判定帧空转导致的起手滞后；
+    // 剩余部分在下一帧释出，保证总量守恒且起步平滑。
+    _lastTwoFingerGlobalPos = d.focalPoint;
+    _lastTwoFingerLocalPos = d.localFocalPoint;
+    final nowUs = DateTime.now().microsecondsSinceEpoch;
+    final pendingStart = _twoFingerPendingStartUs;
+    _lastTwoFingerScrollUs = nowUs;
+    if (pendingStart != null) {
+      final dtUs = nowUs - pendingStart;
+      if (dtUs >= 8000 && dtUs <= 250000) {
+        _twoFingerScrollVelocityX = cumDx * 1000000.0 / dtUs;
+        _twoFingerScrollVelocityY = cumDy * 1000000.0 / dtUs;
+      }
+    }
+    final firstHalfX = cumDx / kTwoFingerCarryFrames;
+    final firstHalfY = cumDy / kTwoFingerCarryFrames;
+    _twoFingerScrollCarryRemainingX = cumDx - firstHalfX;
+    _twoFingerScrollCarryStepX = _twoFingerScrollCarryRemainingX;
+    _twoFingerScrollCarryRemaining = cumDy - firstHalfY;
+    _twoFingerScrollCarryStep = _twoFingerScrollCarryRemaining;
+    _twoFingerScrollCarryFramesLeft = kTwoFingerCarryFrames - 1;
+    if (onTwoFingerScrollUpdate != null &&
+        (firstHalfX != 0.0 || firstHalfY != 0.0)) {
+      onTwoFingerScrollUpdate!(DragUpdateDetails(
+          globalPosition: d.focalPoint,
+          localPosition: d.localFocalPoint,
+          delta: Offset(firstHalfX, firstHalfY)));
+    }
+    debugPrint("twoFingerPending -> twoFingerScroll");
   }
 
   /// Discriminates a pending two-finger gesture.
@@ -398,35 +476,18 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
     if (_twoFingerCumDy.abs() > kTwoFingerVerticalScrollThreshold &&
         _twoFingerCumDy.abs() >
             _twoFingerCumDx.abs() * kTwoFingerDirectionRatio) {
-      _currentState = GestureState.twoFingerScroll;
-      if (onTwoFingerScrollStart != null) {
-        onTwoFingerScrollStart!(DragStartDetails(
-            localPosition: d.localFocalPoint, globalPosition: d.focalPoint));
-      }
-      // 判定当帧立即吐出首份 carry 并触发首次滚动回调，消除判定帧空转导致的起手滞后；
-      // 剩余部分在下一帧释出，保证总量守恒且起步平滑。
-      _lastTwoFingerGlobalPos = d.focalPoint;
-      _lastTwoFingerLocalPos = d.localFocalPoint;
-      final firstHalf = _twoFingerCumDy / kTwoFingerCarryFrames;
-      _twoFingerScrollCarryRemaining = _twoFingerCumDy - firstHalf;
-      _twoFingerScrollCarryStep = _twoFingerScrollCarryRemaining;
-      _twoFingerScrollCarryFramesLeft = kTwoFingerCarryFrames - 1;
-      _recordTwoFingerScrollVelocity(firstHalf);
-      if (onTwoFingerScrollUpdate != null && firstHalf != 0.0) {
-        onTwoFingerScrollUpdate!(DragUpdateDetails(
-            globalPosition: d.focalPoint,
-            localPosition: d.localFocalPoint,
-            delta: Offset(0, firstHalf)));
-      }
-      debugPrint("twoFingerPending -> twoFingerScroll");
+      _commitTwoFingerScroll(d, 0.0, _twoFingerCumDy);
       return;
     }
 
-    // 3. Horizontally dominant -> local pan. A parallel two-finger drag keeps
-    //    the span constant, so test 1 never fires and test 2 never fires
-    //    either: without this branch the gesture stayed pending forever and
-    //    panX/panY were never applied, i.e. the canvas could not be moved
-    //    after zooming in.
+    // 3. Horizontally dominant -> 画布锁定或未放大时滚远端横向，已放大时平移本地画布。
+    if (allowTwoFingerHorizontalScroll &&
+        _twoFingerCumDx.abs() > kTwoFingerVerticalScrollThreshold &&
+        _twoFingerCumDx.abs() >
+            _twoFingerCumDy.abs() * kTwoFingerDirectionRatio) {
+      _commitTwoFingerScroll(d, _twoFingerCumDx, 0.0);
+      return;
+    }
     if (_twoFingerCumDx.abs() > kTwoFingerScrollThreshold &&
         _twoFingerCumDx.abs() >
             _twoFingerCumDy.abs() * kTwoFingerDirectionRatio) {

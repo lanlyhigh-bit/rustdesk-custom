@@ -45,6 +45,12 @@ static ANDROID_HW_DECODE_DISABLED_H264: std::sync::atomic::AtomicBool =
 #[cfg(target_os = "android")]
 static ANDROID_HW_DECODE_DISABLED_H265: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static ANDROID_HW_ENCODE_DISABLED_H264: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static ANDROID_HW_ENCODE_DISABLED_H265: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
 fn is_android_hw_decode_disabled(format: DataFormat) -> bool {
@@ -61,6 +67,29 @@ fn disable_android_hw_decode(format: DataFormat) {
         DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_H264.store(true, std::sync::atomic::Ordering::Relaxed),
         DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_H265.store(true, std::sync::atomic::Ordering::Relaxed),
         _ => {}
+    }
+}
+
+#[cfg(target_os = "android")]
+fn is_android_hw_encode_disabled(format: DataFormat) -> bool {
+    match format {
+        DataFormat::H264 => ANDROID_HW_ENCODE_DISABLED_H264.load(std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_ENCODE_DISABLED_H265.load(std::sync::atomic::Ordering::Relaxed),
+        _ => true,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn disable_android_hw_encode_by_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if lower.contains("h264") {
+        ANDROID_HW_ENCODE_DISABLED_H264.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else if lower.contains("h265") || lower.contains("hevc") {
+        ANDROID_HW_ENCODE_DISABLED_H265.store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
     }
 }
 
@@ -335,6 +364,8 @@ pub struct HwRamDecoder {
     pub info: CodecInfo,
     #[cfg(target_os = "android")]
     mediacodec_fail_count: u8,
+    #[cfg(target_os = "android")]
+    soft_fallback_attempted: bool,
 }
 
 impl HwRamDecoder {
@@ -385,6 +416,8 @@ impl HwRamDecoder {
                 info,
                 #[cfg(target_os = "android")]
                 mediacodec_fail_count: 0,
+                #[cfg(target_os = "android")]
+                soft_fallback_attempted: false,
             }),
             Err(_) => {
                 // 硬解创建失败时仅禁用该格式硬解并立刻无缝回退到 FFmpeg 软解，避免黑屏。
@@ -403,9 +436,11 @@ impl HwRamDecoder {
                                 decoder,
                                 info: soft,
                                 mediacodec_fail_count: 0,
+                                soft_fallback_attempted: true,
                             });
                         }
                     }
+                    return Err(anyhow!(format!("Failed to create decoder")));
                 }
                 HwCodecConfig::clear(false, false);
                 Err(anyhow!(format!("Failed to create decoder")))
@@ -414,7 +449,11 @@ impl HwRamDecoder {
     }
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> ResultType<Vec<HwRamDecoderImage<'a>>> {
         #[cfg(target_os = "android")]
-        if self.info.name.contains("mediacodec") && self.mediacodec_fail_count >= 4 {
+        if self.info.name.contains("mediacodec")
+            && self.mediacodec_fail_count >= 4
+            && !self.soft_fallback_attempted
+        {
+            self.soft_fallback_attempted = true;
             log::warn!(
                 "Android MediaCodec decoder {} failed {} times, fallback to software decoder",
                 self.info.name,
@@ -435,6 +474,8 @@ impl HwRamDecoder {
                     self.decoder = dec;
                     self.info = soft;
                     self.mediacodec_fail_count = 0;
+                } else {
+                    log::error!("create Android software decoder {} failed, stop retrying", soft.name);
                 }
             }
         }
@@ -675,14 +716,16 @@ impl HwCodecConfig {
                             }
                         }
                     }
-                    if let Some(best) = best {
-                        e.push(CodecInfo {
-                            name: format!("{}_mediacodec", t.name_prefix),
-                            mc_name: Some(best),
-                            format: t.data_format,
-                            hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
-                            priority: 0,
-                        });
+                    if !is_android_hw_encode_disabled(t.data_format) {
+                        if let Some(best) = best {
+                            e.push(CodecInfo {
+                                name: format!("{}_mediacodec", t.name_prefix),
+                                mc_name: Some(best),
+                                format: t.data_format,
+                                hwdevice: hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE,
+                                priority: 0,
+                            });
+                        }
                     }
                     // 定制：接入 Android FFmpeg MediaCodec 硬件解码（运行期失败自动回退软解）。
                     if !is_android_hw_decode_disabled(t.data_format) {
@@ -765,8 +808,9 @@ impl HwCodecConfig {
         log::info!("disable hw ram encoder: {name}");
         #[cfg(target_os = "android")]
         {
-            let _ = name;
-            crate::android::ffi::clear_codec_info();
+            if !disable_android_hw_encode_by_name(name) {
+                crate::android::ffi::clear_codec_info();
+            }
         }
         #[cfg(not(target_os = "android"))]
         {

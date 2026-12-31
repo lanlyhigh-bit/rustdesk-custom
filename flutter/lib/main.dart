@@ -326,11 +326,11 @@ showCmWindow({bool isStartup = false}) async {
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
-    final isMinimized = isMacOS ? await windowManager.isMinimized() : false;
-    if (await windowManager.getOpacity() != 1 || isMinimized) {
+    // 仅在被 hideCmWindow 隐藏（opacity != 1）时自动恢复；正常最小化到 Dock（opacity == 1）时保持不打扰
+    if (await windowManager.getOpacity() != 1) {
       if (isMacOS) {
         await windowManager.setSkipTaskbar(false);
-        if (isMinimized) {
+        if (await windowManager.isMinimized()) {
           await windowManager.restore();
         }
       }

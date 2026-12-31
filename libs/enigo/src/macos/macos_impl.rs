@@ -43,6 +43,94 @@ const MOUSE_EVENT_BUTTON_NUMBER_FORWARD: i64 = 4;
 /// The event source user data value of cgevent.
 pub const ENIGO_INPUT_EXTRA_VALUE: i64 = 100;
 
+static TRACKPAD_SCROLL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRACKPAD_SCROLL_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TRACKPAD_SCROLL_END_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<u64>> =
+    std::sync::OnceLock::new();
+
+fn begin_or_continue_trackpad_scroll(phase_began: i64, phase_changed: i64) -> (u64, i64) {
+    use std::sync::atomic::Ordering;
+    let seq = TRACKPAD_SCROLL_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let was_active = TRACKPAD_SCROLL_ACTIVE.swap(true, Ordering::AcqRel);
+    let phase = if was_active { phase_changed } else { phase_began };
+    (seq, phase)
+}
+
+fn schedule_trackpad_scroll_end(seq: u64) {
+    let tx = TRACKPAD_SCROLL_END_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(32);
+        let _ = std::thread::Builder::new()
+            .name("enigo-scroll-end".to_owned())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                use std::sync::mpsc::RecvTimeoutError;
+                use std::time::Duration;
+                const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+                const K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE: u32 = 99;
+                const K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
+                const K_CG_SCROLL_PHASE_ENDED: i64 = 4;
+
+                while let Ok(mut last_seq) = rx.recv() {
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(120)) {
+                            Ok(next_seq) => last_seq = next_seq,
+                            Err(RecvTimeoutError::Timeout) => {
+                                if TRACKPAD_SCROLL_SEQ.load(Ordering::Acquire) == last_seq
+                                    && TRACKPAD_SCROLL_ACTIVE
+                                        .compare_exchange(
+                                            true,
+                                            false,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    if let Ok(src) = CGEventSource::new(
+                                        CGEventSourceStateID::CombinedSessionState,
+                                    ) {
+                                        unsafe {
+                                            let ev = CGEventCreateScrollWheelEvent(
+                                                &src,
+                                                ScrollUnit::Pixel,
+                                                2,
+                                                0,
+                                                0,
+                                            );
+                                            if !ev.is_null() {
+                                                CGEventSetIntegerValueField(
+                                                    ev,
+                                                    K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+                                                    1,
+                                                );
+                                                CGEventSetIntegerValueField(
+                                                    ev,
+                                                    K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE,
+                                                    K_CG_SCROLL_PHASE_ENDED,
+                                                );
+                                                CGEventSetIntegerValueField(
+                                                    ev,
+                                                    K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+                                                    0,
+                                                );
+                                                CGEventPost(CGEventTapLocation::HID, ev);
+                                                CFRelease(ev as *const std::ffi::c_void);
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(seq);
+}
+
 #[allow(improper_ctypes)]
 #[allow(non_snake_case)]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -111,7 +199,6 @@ pub struct Enigo {
     event_source: Option<CGEventSource>,
     double_click_interval: u32,
     last_click_time: Option<std::time::Instant>,
-    last_trackpad_scroll: Option<std::time::Instant>,
     multiple_click: i64,
     ignore_flags: bool,
     flags: CGEventFlags,
@@ -193,7 +280,6 @@ impl Default for Enigo {
             double_click_interval,
             multiple_click: 1,
             last_click_time: None,
-            last_trackpad_scroll: None,
             ignore_flags: false,
             flags: CGEventFlags::CGEventFlagNull,
             char_to_vkey_map: Default::default(),
@@ -723,7 +809,8 @@ impl Enigo {
         }
         if let Some(src) = self.event_source.as_ref() {
             // 像素级触控板滚动单次投递完整位移，并显式写入连续像素与触控板相位字段，
-            // 激活 macOS 原生平滑滚动管线并绕过非连续滚轮加速度曲线。
+            // 激活 macOS 原生平滑滚动管线并绕过非连续滚轮加速度曲线；静默 120ms 后由后台看门狗
+            // 自动补发 ScrollPhase::Ended(4)，保证橡皮筋回弹、滚动条淡出与连续滑动边界完整闭环。
             if is_track_pad {
                 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
                 const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS1: u32 = 93;
@@ -735,14 +822,10 @@ impl Enigo {
                 const K_CG_SCROLL_PHASE_BEGAN: i64 = 1;
                 const K_CG_SCROLL_PHASE_CHANGED: i64 = 2;
 
-                let now = std::time::Instant::now();
-                let phase = match self.last_trackpad_scroll {
-                    Some(prev) if now.duration_since(prev).as_millis() <= 150 => {
-                        K_CG_SCROLL_PHASE_CHANGED
-                    }
-                    _ => K_CG_SCROLL_PHASE_BEGAN,
-                };
-                self.last_trackpad_scroll = Some(now);
+                let (seq, phase) = begin_or_continue_trackpad_scroll(
+                    K_CG_SCROLL_PHASE_BEGAN,
+                    K_CG_SCROLL_PHASE_CHANGED,
+                );
 
                 let delta = length.saturating_neg();
                 let delta64 = delta as i64;
@@ -753,6 +836,9 @@ impl Enigo {
                     } else {
                         CGEventCreateScrollWheelEvent(&src, ScrollUnit::Pixel, 1, delta)
                     };
+                    if mouse_ev.is_null() {
+                        return;
+                    }
                     CGEventSetIntegerValueField(
                         mouse_ev,
                         K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
@@ -794,6 +880,7 @@ impl Enigo {
                     CGEventPost(CGEventTapLocation::HID, mouse_ev);
                     CFRelease(mouse_ev as *const std::ffi::c_void);
                 }
+                schedule_trackpad_scroll_end(seq);
                 return;
             }
             let mut scroll_direction = -1; // 1 left -1 right;
@@ -821,8 +908,10 @@ impl Enigo {
                         )
                     };
 
-                    CGEventPost(CGEventTapLocation::HID, mouse_ev);
-                    CFRelease(mouse_ev as *const std::ffi::c_void);
+                    if !mouse_ev.is_null() {
+                        CGEventPost(CGEventTapLocation::HID, mouse_ev);
+                        CFRelease(mouse_ev as *const std::ffi::c_void);
+                    }
                 }
             }
         }

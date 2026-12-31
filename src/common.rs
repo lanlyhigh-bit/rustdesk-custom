@@ -1366,9 +1366,33 @@ async fn post_request_http(url: &str, body: &str, header: &str) -> ResultType<(u
     Ok((status, text))
 }
 
-/// 开源版 hbbs 不支持 `:21116` HTTP TCP 代理，检测到连接无响应关闭后进程内缓存跳过，避免每次 HTTP 超时再白耗 5 秒。
-static TCP_PROXY_UNSUPPORTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// 开源版 hbbs 不支持 `:21116` HTTP TCP 代理，按目标服务器缓存跳过 10 分钟，避免每次 HTTP 超时再白耗 5 秒，
+/// 同时允许切换服务器或过期后自动恢复重试。
+const TCP_PROXY_UNSUPPORTED_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+lazy_static::lazy_static! {
+    static ref TCP_PROXY_UNSUPPORTED_TARGETS: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> =
+        Default::default();
+}
+
+fn is_tcp_proxy_unsupported(url: &str) -> bool {
+    let target = tcp_proxy_log_target(url);
+    let mut cache = TCP_PROXY_UNSUPPORTED_TARGETS.lock().unwrap();
+    if let Some(at) = cache.get(&target) {
+        if at.elapsed() < TCP_PROXY_UNSUPPORTED_TTL {
+            return true;
+        }
+        cache.remove(&target);
+    }
+    false
+}
+
+fn mark_tcp_proxy_unsupported(url: &str) {
+    let target = tcp_proxy_log_target(url);
+    TCP_PROXY_UNSUPPORTED_TARGETS
+        .lock()
+        .unwrap()
+        .insert(target, std::time::Instant::now());
+}
 
 /// Try `http_fn` first; on connection failure or 5xx, fall back to `tcp_fn`
 /// if the URL is eligible. 4xx responses are returned as-is.
@@ -1393,7 +1417,7 @@ where
     };
 
     if should_fallback
-        && !TCP_PROXY_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+        && !is_tcp_proxy_unsupported(url)
         && can_fallback_to_raw_tcp(url)
     {
         log::warn!(
@@ -1412,7 +1436,7 @@ where
                     .to_string()
                     .contains("TCP proxy connection closed without response")
                 {
-                    TCP_PROXY_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    mark_tcp_proxy_unsupported(url);
                 }
                 log::warn!("TCP proxy fallback also failed: {:?}", tcp_err);
             }
@@ -1472,7 +1496,7 @@ pub async fn post_request_with_status(
         Ok((status, _)) => *status >= 500,
     };
     if should_fallback
-        && !TCP_PROXY_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+        && !is_tcp_proxy_unsupported(&url)
         && can_fallback_to_raw_tcp(&url)
     {
         log::warn!(
@@ -1490,7 +1514,7 @@ pub async fn post_request_with_status(
                     .to_string()
                     .contains("TCP proxy connection closed without response")
                 {
-                    TCP_PROXY_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    mark_tcp_proxy_unsupported(&url);
                 }
                 log::warn!("TCP proxy fallback also failed: {:?}", tcp_err);
             }

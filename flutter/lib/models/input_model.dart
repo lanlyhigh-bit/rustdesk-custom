@@ -1214,11 +1214,13 @@ class InputModel {
   static const double _kGestureFlingMaxVelocity = 2200.0;
   static const double _kGestureFlingStopVelocity = 70.0;
   static const double _kGestureFlingDecay = 0.84;
+  double _gestureScrollUnsentX = 0;
   double _gestureScrollUnsent = 0;
   String _gestureScrollPendingType = 'wheel';
   int _gestureScrollIdleTicks = 0;
   Timer? _gestureScrollFlushTimer;
   Timer? _gestureScrollFlingTimer;
+  double _gestureScrollFlingVelocityX = 0.0;
   double _gestureScrollFlingVelocity = 0.0;
   bool _gestureScrollFlingTwoFinger = true;
   int _lastGestureFlingUs = 0;
@@ -1226,6 +1228,7 @@ class InputModel {
   void resetGestureScroll() {
     _gestureScrollFlushTimer?.cancel();
     _gestureScrollFlushTimer = null;
+    _gestureScrollUnsentX = 0;
     _gestureScrollUnsent = 0;
     _gestureScrollIdleTicks = 0;
   }
@@ -1233,6 +1236,7 @@ class InputModel {
   void stopGestureScrollFling() {
     _gestureScrollFlingTimer?.cancel();
     _gestureScrollFlingTimer = null;
+    _gestureScrollFlingVelocityX = 0.0;
     _gestureScrollFlingVelocity = 0.0;
     _lastGestureFlingUs = 0;
   }
@@ -1249,18 +1253,21 @@ class InputModel {
       _gestureScrollIdleTicks = 0;
     }
     if (isViewOnly || isViewCamera) {
+      _gestureScrollUnsentX = 0;
       _gestureScrollUnsent = 0;
       return;
     }
+    final int x = _gestureScrollUnsentX.truncate();
     final int y = _gestureScrollUnsent.truncate();
-    if (y == 0) return;
+    if (x == 0 && y == 0) return;
+    _gestureScrollUnsentX -= x.toDouble();
     _gestureScrollUnsent -= y.toDouble();
     bind.sessionSendMouse(
         sessionId: sessionId,
         msg: json.encode(modify({
           'id': id,
           'type': _gestureScrollPendingType,
-          'x': '0',
+          'x': x.toString(),
           'y': y.toString(),
         })));
   }
@@ -1270,7 +1277,8 @@ class InputModel {
       resetGestureScroll();
       return;
     }
-    if (_gestureScrollUnsent.truncate() != 0) {
+    if (_gestureScrollUnsentX.truncate() != 0 ||
+        _gestureScrollUnsent.truncate() != 0) {
       _gestureScrollIdleTicks = 0;
       _flushGestureScroll(cancelTimer: false);
     } else {
@@ -1297,33 +1305,36 @@ class InputModel {
     return (1.8 / canvasScale).clamp(1.8, 11.0);
   }
 
-  void _accumulateGestureScrollDelta(double fingerDy, {bool twoFinger = false}) {
+  void _accumulateGestureScrollDelta(double fingerDy,
+      {double fingerDx = 0.0, bool twoFinger = false}) {
     syncScrollOptionsIfNeeded();
     final platform = peerPlatform;
-    final double delta;
+    final double factor;
     final String type;
     if (platform == kPeerPlatformWindows) {
       type = 'trackpad';
-      delta = twoFinger
-          ? fingerDy * _twoFingerVisualGain(platform) * _scrollSpeed
-          : fingerDy * (120 / 4 * _scrollSpeed);
+      factor = twoFinger
+          ? _twoFingerVisualGain(platform) * _scrollSpeed
+          : (120 / 4 * _scrollSpeed);
     } else if (platform == kPeerPlatformMacOS) {
       type = 'trackpad';
-      delta = twoFinger
-          ? fingerDy * _twoFingerVisualGain(platform) * _scrollSpeed
-          : fingerDy * (4.0 * _scrollSpeed);
+      factor = twoFinger
+          ? _twoFingerVisualGain(platform) * _scrollSpeed
+          : (4.0 * _scrollSpeed);
     } else {
       type = 'wheel';
-      final scaledDy = twoFinger ? fingerDy * _kTwoFingerScrollScale : fingerDy;
-      delta = scaledDy * (_scrollSpeed / 4);
+      factor = (twoFinger ? _kTwoFingerScrollScale : 1.0) * (_scrollSpeed / 4);
     }
     _gestureScrollPendingType = type;
-    _gestureScrollUnsent += delta;
+    _gestureScrollUnsentX += fingerDx * factor;
+    _gestureScrollUnsent += fingerDy * factor;
   }
 
-  void gestureScroll(double fingerDy, {bool twoFinger = false}) {
+  void gestureScroll(double fingerDy,
+      {double fingerDx = 0.0, bool twoFinger = false}) {
     if (isViewOnly || isViewCamera) return;
-    _accumulateGestureScrollDelta(fingerDy, twoFinger: twoFinger);
+    _accumulateGestureScrollDelta(fingerDy,
+        fingerDx: fingerDx, twoFinger: twoFinger);
     _gestureScrollIdleTicks = 0;
     if (_gestureScrollFlushTimer == null) {
       // 起手首包立即发出（消除 Timer.periodic 首次 16ms 空等），后续按严格 16ms 周期均匀 flush
@@ -1335,15 +1346,20 @@ class InputModel {
     }
   }
 
-  void endGestureScroll(double velocityY, {bool twoFinger = false}) {
+  void endGestureScroll(double velocityY,
+      {double velocityX = 0.0, bool twoFinger = false}) {
     _flushGestureScroll(cancelTimer: true);
     stopGestureScrollFling();
     if (isViewOnly || isViewCamera) return;
-    if (velocityY.abs() < _kGestureFlingMinVelocity) return;
-    _gestureScrollFlingVelocity = velocityY.clamp(
-      -_kGestureFlingMaxVelocity,
-      _kGestureFlingMaxVelocity,
-    );
+    final vx = velocityX.abs() >= _kGestureFlingMinVelocity
+        ? velocityX.clamp(-_kGestureFlingMaxVelocity, _kGestureFlingMaxVelocity)
+        : 0.0;
+    final vy = velocityY.abs() >= _kGestureFlingMinVelocity
+        ? velocityY.clamp(-_kGestureFlingMaxVelocity, _kGestureFlingMaxVelocity)
+        : 0.0;
+    if (vx == 0.0 && vy == 0.0) return;
+    _gestureScrollFlingVelocityX = vx;
+    _gestureScrollFlingVelocity = vy;
     _gestureScrollFlingTwoFinger = twoFinger;
     _lastGestureFlingUs = DateTime.now().microsecondsSinceEpoch;
     _gestureScrollFlingTimer = Timer.periodic(
@@ -1358,13 +1374,18 @@ class InputModel {
         final dtSec =
             ((nowUs - _lastGestureFlingUs) / 1000000.0).clamp(0.004, 0.050);
         _lastGestureFlingUs = nowUs;
+        final dx = _gestureScrollFlingVelocityX * dtSec;
         final dy = _gestureScrollFlingVelocity * dtSec;
-        _accumulateGestureScrollDelta(dy, twoFinger: _gestureScrollFlingTwoFinger);
+        _accumulateGestureScrollDelta(dy,
+            fingerDx: dx, twoFinger: _gestureScrollFlingTwoFinger);
         _flushGestureScroll(cancelTimer: false);
-        _gestureScrollFlingVelocity *=
-            pow(_kGestureFlingDecay, dtSec / (_kGestureScrollFlushIntervalMs / 1000.0))
-                .toDouble();
-        if (_gestureScrollFlingVelocity.abs() < _kGestureFlingStopVelocity) {
+        final decay = pow(_kGestureFlingDecay,
+                dtSec / (_kGestureScrollFlushIntervalMs / 1000.0))
+            .toDouble();
+        _gestureScrollFlingVelocityX *= decay;
+        _gestureScrollFlingVelocity *= decay;
+        if (_gestureScrollFlingVelocityX.abs() < _kGestureFlingStopVelocity &&
+            _gestureScrollFlingVelocity.abs() < _kGestureFlingStopVelocity) {
           _flushGestureScroll(cancelTimer: true);
           stopGestureScrollFling();
         }
@@ -1584,6 +1605,7 @@ class InputModel {
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
     _lastScale = 1.0;
     _stopFling = true;
+    _trackpadScrollUnsent = Offset.zero;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (peerPlatform == kPeerPlatformAndroid) {
@@ -1616,22 +1638,19 @@ class InputModel {
     delta = _filterTrackpadDeltaAxis(delta);
     _trackpadLastDelta = delta;
 
-    var x = delta.dx.toInt();
-    var y = delta.dy.toInt();
+    final int x;
+    final int y;
     if (peerPlatform == kPeerPlatformLinux) {
       _trackpadScrollUnsent += (delta * _trackpadAdjustPeerLinux);
       x = _trackpadScrollUnsent.dx.truncate();
       y = _trackpadScrollUnsent.dy.truncate();
       _trackpadScrollUnsent -= Offset(x.toDouble(), y.toDouble());
     } else {
-      if (x == 0 && y == 0) {
-        final thr = 0.1;
-        if (delta.dx.abs() > delta.dy.abs()) {
-          x = delta.dx > thr ? 1 : (delta.dx < -thr ? -1 : 0);
-        } else {
-          y = delta.dy > thr ? 1 : (delta.dy < -thr ? -1 : 0);
-        }
-      }
+      // Windows / macOS 同样累加小数残差，消除慢滑截断丢位移与 0.1~0.99 强行输出 ±1 的非线性跳变。
+      _trackpadScrollUnsent += delta;
+      x = _trackpadScrollUnsent.dx.truncate();
+      y = _trackpadScrollUnsent.dy.truncate();
+      _trackpadScrollUnsent -= Offset(x.toDouble(), y.toDouble());
     }
     if (x != 0 || y != 0) {
       if (peerPlatform == kPeerPlatformAndroid) {
@@ -1717,6 +1736,7 @@ class InputModel {
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
+    _trackpadScrollUnsent = Offset.zero;
     if (isViewCamera) return;
     if (peerPlatform == kPeerPlatformAndroid) {
       handlePointerEvent('touch', kMouseEventTypePanEnd, e.position);

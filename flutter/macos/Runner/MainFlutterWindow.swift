@@ -175,6 +175,10 @@ final class RustDeskWindowDropTarget: NSView {
 }
 
 class MainFlutterWindow: NSWindow {
+    private var cmEverRenderedOnscreen = false
+    private var cmPendingAutoMinimize = false
+    private var cmAutoMinimizePolling = false
+    private var cmReadyStableTicks = 0
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
@@ -237,6 +241,104 @@ class MainFlutterWindow: NSWindow {
     override public func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
         super.order(place, relativeTo: otherWin)
         hiddenWindowAtLaunch()
+    }
+
+    override public func becomeKey() {
+        super.becomeKey()
+        if CommandLine.arguments.contains("--cm")
+            && self.isVisible
+            && !self.isMiniaturized
+            && self.occlusionState.contains(.visible)
+        {
+            cmEverRenderedOnscreen = true
+            if cmPendingAutoMinimize {
+                scheduleCmAutoMinimizeCheck()
+            }
+        }
+    }
+
+    private func performSuperMiniaturize() {
+        super.miniaturize(nil)
+    }
+
+    private func isCmReadyForThumbnail() -> Bool {
+        return self.isVisible
+            && !self.isMiniaturized
+            && self.alphaValue >= 0.99
+            && self.occlusionState.contains(.visible)
+    }
+
+    private func scheduleCmAutoMinimizeCheck() {
+        guard cmPendingAutoMinimize, !cmAutoMinimizePolling else { return }
+        cmAutoMinimizePolling = true
+        pollCmAutoMinimize()
+    }
+
+    private func pollCmAutoMinimize() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self else { return }
+            guard self.cmPendingAutoMinimize, self.isVisible, !self.isMiniaturized else {
+                self.cmAutoMinimizePolling = false
+                self.cmPendingAutoMinimize = false
+                self.cmReadyStableTicks = 0
+                return
+            }
+            if self.isCmReadyForThumbnail() {
+                self.cmEverRenderedOnscreen = true
+                self.cmReadyStableTicks += 1
+                // 连续两次确认窗口已真实上屏合成（约 1s），确保 Dock 抓到完整白色窗口缩略图
+                if self.cmReadyStableTicks >= 2 && (Self.isWindowOnscreen(windowNumber: self.windowNumber) || self.cmReadyStableTicks >= 3) {
+                    self.cmAutoMinimizePolling = false
+                    self.cmPendingAutoMinimize = false
+                    self.cmReadyStableTicks = 0
+                    self.displayIfNeeded()
+                    self.performSuperMiniaturize()
+                    return
+                }
+            } else {
+                self.cmReadyStableTicks = 0
+            }
+            self.pollCmAutoMinimize()
+        }
+    }
+
+    override public func miniaturize(_ sender: Any?) {
+        if CommandLine.arguments.contains("--cm") {
+            self.isOpaque = true
+            self.alphaValue = 1.0
+            self.miniwindowImage = nil
+            // 自动最小化（sender == nil）时，若窗口尚未在桌面真正合成显示（如触发了调度中心），
+            // 先延后并轮询等待上屏，避免 Dock 抓到空白透明缩略图，也不依赖再次 becomeKey 才能触发。
+            if sender == nil && (!cmEverRenderedOnscreen || !isCmReadyForThumbnail() || !Self.isWindowOnscreen(windowNumber: self.windowNumber)) {
+                cmPendingAutoMinimize = true
+                cmReadyStableTicks = 0
+                scheduleCmAutoMinimizeCheck()
+                return
+            }
+            cmPendingAutoMinimize = false
+            cmAutoMinimizePolling = false
+            cmReadyStableTicks = 0
+            self.displayIfNeeded()
+        }
+        super.miniaturize(sender)
+    }
+
+    override public func deminiaturize(_ sender: Any?) {
+        if CommandLine.arguments.contains("--cm") {
+            cmPendingAutoMinimize = false
+            cmAutoMinimizePolling = false
+            cmReadyStableTicks = 0
+            self.miniwindowImage = nil
+        }
+        super.deminiaturize(sender)
+    }
+
+    private static func isWindowOnscreen(windowNumber: Int) -> Bool {
+        guard windowNumber > 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return list.contains { ($0[kCGWindowNumber as String] as? Int) == windowNumber }
     }
 
     /// Override window theme.

@@ -365,6 +365,15 @@ impl Encoder {
         USABLE_ENCODING.lock().unwrap().clone()
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn can_upgrade_h264_to_h265() -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap();
+        !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|s| s.ability_h265 > 0 && s.prefer != PreferCodec::H264.into())
+    }
+
     pub fn set_fallback(config: &EncoderCfg) {
         let format = match config {
             EncoderCfg::VPX(vpx) => match vpx.codec {
@@ -984,10 +993,10 @@ pub fn codec_thread_num(limit: usize) -> usize {
     let mut s = System::new();
     s.refresh_memory();
     let mut memory = s.available_memory() / 1024 / 1024 / 1024;
-    // macOS 统一内存的 File Cache 可随时回收，旧版 sysinfo 未计入 available_memory 常报 0G，
-    // 避免 10 核 Mac 被错误锁死为单线程编解码。
+    // macOS 统一内存的 File Cache 可随时回收，旧版 sysinfo 未计入 available_memory 常报 0~2G，
+    // 避免多核 Mac 被错误锁死为单线程编解码。
     #[cfg(target_os = "macos")]
-    if memory < 2 {
+    if memory <= 4 {
         let total_gb = s.total_memory() / 1024 / 1024 / 1024;
         memory = (total_gb / 2).max(4);
     }
@@ -1012,6 +1021,10 @@ pub fn codec_thread_num(limit: usize) -> usize {
     }
     res = std::cmp::min(res, max / 2);
     res = std::cmp::min(res, memory as usize / 2);
+    #[cfg(target_os = "macos")]
+    if max >= 4 && memory >= 4 {
+        res = res.max(2);
+    }
     //  Use common thread count
     res = match res {
         _ if res >= 64 => 64,

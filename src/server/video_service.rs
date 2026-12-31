@@ -716,7 +716,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         let now = time::Instant::now();
-        if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
+        // 首帧阶段（如熄屏唤醒后显示器重握手期间）提高分辨率变更轮询频率，减少 1s 空等。
+        let check_display_interval_ms = if first_frame { 250 } else { 1000 };
+        if vs.source.is_monitor()
+            && last_check_displays.elapsed().as_millis() > check_display_interval_ms
+        {
             last_check_displays = now;
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
@@ -1012,6 +1016,7 @@ fn get_encoder_config(
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 let hw_format = if negotiated_codec == CodecFormat::H264
                     && (c.width > 2560 || c.height > 1600)
+                    && Encoder::can_upgrade_h264_to_h265()
                     && HwRamEncoder::try_get(CodecFormat::H265).is_some()
                 {
                     CodecFormat::H265

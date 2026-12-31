@@ -14,7 +14,12 @@
           <string>Aqua</string>
         </array>
         <key>KeepAlive</key>
-        <true />
+        <dict>
+            <key>SuccessfulExit</key>
+            <false />
+            <key>AfterInitialDemand</key>
+            <false />
+        </dict>
         <key>ThrottleInterval</key>
         <integer>3</integer>
         <key>RunAtLoad</key>

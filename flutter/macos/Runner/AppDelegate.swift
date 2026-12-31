@@ -14,6 +14,10 @@ class AppDelegate: FlutterAppDelegate {
         // 点击 --cm 进程的 Dock 图标时直接还原并置顶连接管理窗口
         if CommandLine.arguments.contains("--cm") {
             for win in sender.windows {
+                // 防止窗口曾在透明度为 0 时被隐藏，点 Dock 图标唤起时确保完全可见
+                if win.alphaValue < 1.0 {
+                    win.alphaValue = 1.0
+                }
                 if win.isMiniaturized {
                     win.deminiaturize(nil)
                 }
