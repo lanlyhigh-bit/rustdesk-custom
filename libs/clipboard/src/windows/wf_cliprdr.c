@@ -28,6 +28,7 @@
 #include <ole2.h>
 #include <stdint.h>
 #include <shlobj.h>
+#include <shldisp.h>
 #include <wchar.h>
 #include <windows.h>
 #include <winuser.h>
@@ -361,11 +362,19 @@ struct _CliprdrStream
 };
 typedef struct _CliprdrStream CliprdrStream;
 
+/* {3D8B0590-F691-11D2-8EA9-006097DF5BD4} - IID_IDataObjectAsyncCapability (IAsyncOperation) */
+static const GUID WF_IID_IDataObjectAsyncCapability = {
+	0x3D8B0590, 0xF691, 0x11D2, { 0x8E, 0xA9, 0x00, 0x60, 0x97, 0xDF, 0x5B, 0xD4 }
+};
+
 struct _CliprdrDataObject
 {
 	IDataObject iDataObject;
+	IDataObjectAsyncCapability iAsyncCapability;
 
 	LONG m_lRefCount;
+	BOOL m_fDoOpAsync;
+	BOOL m_fInAsyncOp;
 	FORMATETC *m_pFormatEtc;
 	STGMEDIUM *m_pStgMedium;
 	ULONG m_nNumFormats;
@@ -924,6 +933,13 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_QueryInterface(IDataObject *T
 		*ppvObject = This;
 		return S_OK;
 	}
+	else if (IsEqualIID(riid, &WF_IID_IDataObjectAsyncCapability))
+	{
+		CliprdrDataObject *instance = (CliprdrDataObject *)This;
+		IDataObject_AddRef(This);
+		*ppvObject = &instance->iAsyncCapability;
+		return S_OK;
+	}
 	else
 	{
 		*ppvObject = 0;
@@ -983,7 +999,8 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
 		return E_INVALIDARG;
 
 	// If `Ctrl+C` is not pressed yet, do not handle the file paste, and empty the clipboard.
-	if (!clipboard->copied) {
+	// 正在进行的异步多文件拷贝允许继续获取后续文件流，避免中途本地复制其他内容打断拷贝。
+	if (!clipboard->copied && !instance->m_fInAsyncOp) {
 		if (try_open_clipboard(clipboard->hwnd)) {
 			EmptyClipboard();
 			CloseClipboard();
@@ -1188,11 +1205,99 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_EnumDAdvise(IDataObject *This
 	return OLE_E_ADVISENOTSUPPORTED;
 }
 
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_QueryInterface(
+	IDataObjectAsyncCapability *This, REFIID riid, void **ppvObject)
+{
+	CliprdrDataObject *instance;
+	if (!This || !ppvObject)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	return CliprdrDataObject_QueryInterface(&instance->iDataObject, riid, ppvObject);
+}
+
+static ULONG STDMETHODCALLTYPE CliprdrAsyncCapability_AddRef(IDataObjectAsyncCapability *This)
+{
+	CliprdrDataObject *instance;
+	if (!This)
+		return 0;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	return CliprdrDataObject_AddRef(&instance->iDataObject);
+}
+
+static ULONG STDMETHODCALLTYPE CliprdrAsyncCapability_Release(IDataObjectAsyncCapability *This)
+{
+	CliprdrDataObject *instance;
+	if (!This)
+		return 0;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	return CliprdrDataObject_Release(&instance->iDataObject);
+}
+
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_SetAsyncMode(
+	IDataObjectAsyncCapability *This, BOOL fDoOpAsync)
+{
+	CliprdrDataObject *instance;
+	if (!This)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	instance->m_fDoOpAsync = fDoOpAsync ? TRUE : FALSE;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_GetAsyncMode(
+	IDataObjectAsyncCapability *This, BOOL *pfIsOpAsync)
+{
+	CliprdrDataObject *instance;
+	if (!This || !pfIsOpAsync)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	*pfIsOpAsync = instance->m_fDoOpAsync;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_StartOperation(
+	IDataObjectAsyncCapability *This, IBindCtx *pbcReserved)
+{
+	CliprdrDataObject *instance;
+	(void)pbcReserved;
+	if (!This)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	instance->m_fInAsyncOp = TRUE;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_InOperation(
+	IDataObjectAsyncCapability *This, BOOL *pfInAsyncOp)
+{
+	CliprdrDataObject *instance;
+	if (!This || !pfInAsyncOp)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	*pfInAsyncOp = instance->m_fInAsyncOp;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_EndOperation(
+	IDataObjectAsyncCapability *This, HRESULT hResult, IBindCtx *pbcReserved, DWORD dwEffects)
+{
+	CliprdrDataObject *instance;
+	(void)hResult;
+	(void)pbcReserved;
+	(void)dwEffects;
+	if (!This)
+		return E_INVALIDARG;
+	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
+	instance->m_fInAsyncOp = FALSE;
+	return S_OK;
+}
+
 static CliprdrDataObject *CliprdrDataObject_New(UINT32 connID, FORMATETC *fmtetc, STGMEDIUM *stgmed, ULONG count,
 												void *data)
 {
 	CliprdrDataObject *instance = NULL;
 	IDataObject *iDataObject = NULL;
+	IDataObjectAsyncCapability *iAsyncCapability = NULL;
 	instance = (CliprdrDataObject *)calloc(1, sizeof(CliprdrDataObject));
 
 	if (!instance)
@@ -1220,7 +1325,23 @@ static CliprdrDataObject *CliprdrDataObject_New(UINT32 connID, FORMATETC *fmtetc
 	iDataObject->lpVtbl->DAdvise = CliprdrDataObject_DAdvise;
 	iDataObject->lpVtbl->DUnadvise = CliprdrDataObject_DUnadvise;
 	iDataObject->lpVtbl->EnumDAdvise = CliprdrDataObject_EnumDAdvise;
+
+	iAsyncCapability = &instance->iAsyncCapability;
+	iAsyncCapability->lpVtbl = (IDataObjectAsyncCapabilityVtbl *)calloc(1, sizeof(IDataObjectAsyncCapabilityVtbl));
+	if (!iAsyncCapability->lpVtbl)
+		goto error;
+	iAsyncCapability->lpVtbl->QueryInterface = CliprdrAsyncCapability_QueryInterface;
+	iAsyncCapability->lpVtbl->AddRef = CliprdrAsyncCapability_AddRef;
+	iAsyncCapability->lpVtbl->Release = CliprdrAsyncCapability_Release;
+	iAsyncCapability->lpVtbl->SetAsyncMode = CliprdrAsyncCapability_SetAsyncMode;
+	iAsyncCapability->lpVtbl->GetAsyncMode = CliprdrAsyncCapability_GetAsyncMode;
+	iAsyncCapability->lpVtbl->StartOperation = CliprdrAsyncCapability_StartOperation;
+	iAsyncCapability->lpVtbl->InOperation = CliprdrAsyncCapability_InOperation;
+	iAsyncCapability->lpVtbl->EndOperation = CliprdrAsyncCapability_EndOperation;
+
 	instance->m_lRefCount = 1;
+	instance->m_fDoOpAsync = TRUE;
+	instance->m_fInAsyncOp = FALSE;
 	instance->m_nNumFormats = count;
 	instance->m_pData = data;
 	instance->m_nStreams = 0;
@@ -1259,6 +1380,7 @@ void CliprdrDataObject_Delete(CliprdrDataObject *instance)
 	if (instance)
 	{
 		free(instance->iDataObject.lpVtbl);
+		free(instance->iAsyncCapability.lpVtbl);
 		free(instance->m_pFormatEtc);
 		free(instance->m_pStgMedium);
 
