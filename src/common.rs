@@ -1235,7 +1235,13 @@ async fn tcp_proxy_request(
     let overall_timeout = CONNECT_TIMEOUT + READ_TIMEOUT;
     timeout(overall_timeout, async {
         let target = crate::net_target::pick_reachable(&tcp_addr).await;
-        let mut conn = socket_client::connect_tcp(&*target, CONNECT_TIMEOUT).await?;
+        let mut conn = match socket_client::connect_tcp(&*target, CONNECT_TIMEOUT).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::net_target::invalidate(&tcp_addr);
+                return Err(e);
+            }
+        };
         let key = crate::get_key(true).await;
         // 与 client / rendezvous_mediator / server 同判定：普通字符串 key 下 hbbs 无签名私钥。
         if crate::client::custom_key_is_server_pk(&key) {

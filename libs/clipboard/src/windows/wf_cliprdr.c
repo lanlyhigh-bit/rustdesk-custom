@@ -373,8 +373,8 @@ struct _CliprdrDataObject
 	IDataObjectAsyncCapability iAsyncCapability;
 
 	LONG m_lRefCount;
-	BOOL m_fDoOpAsync;
-	BOOL m_fInAsyncOp;
+	volatile LONG m_fDoOpAsync;
+	volatile LONG m_fInAsyncOp;
 	FORMATETC *m_pFormatEtc;
 	STGMEDIUM *m_pStgMedium;
 	ULONG m_nNumFormats;
@@ -1000,7 +1000,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
 
 	// If `Ctrl+C` is not pressed yet, do not handle the file paste, and empty the clipboard.
 	// 正在进行的异步多文件拷贝允许继续获取后续文件流，避免中途本地复制其他内容打断拷贝。
-	if (!clipboard->copied && !instance->m_fInAsyncOp) {
+	if (!clipboard->copied && !InterlockedCompareExchange(&instance->m_fInAsyncOp, 0, 0)) {
 		if (try_open_clipboard(clipboard->hwnd)) {
 			EmptyClipboard();
 			CloseClipboard();
@@ -1240,7 +1240,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_SetAsyncMode(
 	if (!This)
 		return E_INVALIDARG;
 	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
-	instance->m_fDoOpAsync = fDoOpAsync ? TRUE : FALSE;
+	InterlockedExchange(&instance->m_fDoOpAsync, fDoOpAsync ? 1 : 0);
 	return S_OK;
 }
 
@@ -1251,7 +1251,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_GetAsyncMode(
 	if (!This || !pfIsOpAsync)
 		return E_INVALIDARG;
 	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
-	*pfIsOpAsync = instance->m_fDoOpAsync;
+	*pfIsOpAsync = InterlockedCompareExchange(&instance->m_fDoOpAsync, 0, 0) ? TRUE : FALSE;
 	return S_OK;
 }
 
@@ -1263,7 +1263,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_StartOperation(
 	if (!This)
 		return E_INVALIDARG;
 	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
-	instance->m_fInAsyncOp = TRUE;
+	InterlockedExchange(&instance->m_fInAsyncOp, 1);
 	return S_OK;
 }
 
@@ -1274,7 +1274,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_InOperation(
 	if (!This || !pfInAsyncOp)
 		return E_INVALIDARG;
 	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
-	*pfInAsyncOp = instance->m_fInAsyncOp;
+	*pfInAsyncOp = InterlockedCompareExchange(&instance->m_fInAsyncOp, 0, 0) ? TRUE : FALSE;
 	return S_OK;
 }
 
@@ -1288,7 +1288,7 @@ static HRESULT STDMETHODCALLTYPE CliprdrAsyncCapability_EndOperation(
 	if (!This)
 		return E_INVALIDARG;
 	instance = CONTAINING_RECORD(This, CliprdrDataObject, iAsyncCapability);
-	instance->m_fInAsyncOp = FALSE;
+	InterlockedExchange(&instance->m_fInAsyncOp, 0);
 	return S_OK;
 }
 
@@ -1340,8 +1340,8 @@ static CliprdrDataObject *CliprdrDataObject_New(UINT32 connID, FORMATETC *fmtetc
 	iAsyncCapability->lpVtbl->EndOperation = CliprdrAsyncCapability_EndOperation;
 
 	instance->m_lRefCount = 1;
-	instance->m_fDoOpAsync = TRUE;
-	instance->m_fInAsyncOp = FALSE;
+	instance->m_fDoOpAsync = 1;
+	instance->m_fInAsyncOp = 0;
 	instance->m_nNumFormats = count;
 	instance->m_pData = data;
 	instance->m_nStreams = 0;

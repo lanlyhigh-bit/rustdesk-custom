@@ -11,9 +11,10 @@ class AppDelegate: FlutterAppDelegate {
   }
     
     override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 点击 --cm 进程的 Dock 图标时直接还原并置顶连接管理窗口
+        // 点击 --cm 进程的 Dock 图标时仅还原并置顶连接管理主窗口，避免误唤隐藏辅助面板
         if CommandLine.arguments.contains("--cm") {
-            for win in sender.windows {
+            let targets = sender.windows.filter { $0 is MainFlutterWindow }
+            for win in (targets.isEmpty ? sender.windows : targets) {
                 // 防止窗口曾在透明度为 0 时被隐藏，点 Dock 图标唤起时确保完全可见
                 if win.alphaValue < 1.0 {
                     win.alphaValue = 1.0

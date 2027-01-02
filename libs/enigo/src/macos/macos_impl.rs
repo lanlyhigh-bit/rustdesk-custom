@@ -46,7 +46,7 @@ pub const ENIGO_INPUT_EXTRA_VALUE: i64 = 100;
 static TRACKPAD_SCROLL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TRACKPAD_SCROLL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static TRACKPAD_SCROLL_END_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<u64>> =
+static TRACKPAD_SCROLL_END_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> =
     std::sync::OnceLock::new();
 
 fn begin_or_continue_trackpad_scroll(phase_began: i64, phase_changed: i64) -> (u64, i64) {
@@ -57,9 +57,11 @@ fn begin_or_continue_trackpad_scroll(phase_began: i64, phase_changed: i64) -> (u
     (seq, phase)
 }
 
-fn schedule_trackpad_scroll_end(seq: u64) {
+fn schedule_trackpad_scroll_end(_seq: u64) {
     let tx = TRACKPAD_SCROLL_END_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(32);
+        // 容量为 1 仅作唤醒信号，真正序号始终从原子 TRACKPAD_SCROLL_SEQ 读取，
+        // 避免高频滑动塞满有界队列丢失尾包导致 Ended 永不发送、ACTIVE 永久锁死。
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         let _ = std::thread::Builder::new()
             .name("enigo-scroll-end".to_owned())
             .spawn(move || {
@@ -71,20 +73,27 @@ fn schedule_trackpad_scroll_end(seq: u64) {
                 const K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE: u32 = 123;
                 const K_CG_SCROLL_PHASE_ENDED: i64 = 4;
 
-                while let Ok(mut last_seq) = rx.recv() {
+                while rx.recv().is_ok() {
+                    let mut last_seq = TRACKPAD_SCROLL_SEQ.load(Ordering::Acquire);
                     loop {
                         match rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(next_seq) => last_seq = next_seq,
+                            Ok(()) => {
+                                last_seq = TRACKPAD_SCROLL_SEQ.load(Ordering::Acquire);
+                            }
                             Err(RecvTimeoutError::Timeout) => {
-                                if TRACKPAD_SCROLL_SEQ.load(Ordering::Acquire) == last_seq
-                                    && TRACKPAD_SCROLL_ACTIVE
-                                        .compare_exchange(
-                                            true,
-                                            false,
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
-                                        )
-                                        .is_ok()
+                                let cur_seq = TRACKPAD_SCROLL_SEQ.load(Ordering::Acquire);
+                                if cur_seq != last_seq {
+                                    last_seq = cur_seq;
+                                    continue;
+                                }
+                                if TRACKPAD_SCROLL_ACTIVE
+                                    .compare_exchange(
+                                        true,
+                                        false,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
                                 {
                                     if let Ok(src) = CGEventSource::new(
                                         CGEventSourceStateID::CombinedSessionState,
@@ -128,7 +137,7 @@ fn schedule_trackpad_scroll_end(seq: u64) {
             });
         tx
     });
-    let _ = tx.try_send(seq);
+    let _ = tx.try_send(());
 }
 
 #[allow(improper_ctypes)]

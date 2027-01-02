@@ -70,6 +70,12 @@ pub fn clear_cache() {
     map.clear();
 }
 
+/// 精确清除单个目标的选址缓存，避免单次连接失败后 30s 内反复撞向已失效地址。
+pub fn invalidate(target: &str) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(k, _), _| k != target);
+}
+
 /// 把 `host[:port]` 变成当前网络下可达的 `ip:port`。
 ///
 /// 返回值为字符串，直接喂给 `connect_tcp` / `new_udp_for` 等上游函数；

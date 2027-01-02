@@ -670,8 +670,13 @@ fn run(vs: VideoService) -> ResultType<()> {
         )?;
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
-                // 若分辨率已变化，try_broadcast_display_changed 会立即返回 Err("SWITCH") 触发重建。
-                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                // 仅在分辨率变化触发明确 SWITCH 时才退出重建，其他非致命错误打日志保活当前视频循环。
+                if let Err(e) = try_broadcast_display_changed(&sp, display_idx, &c, true) {
+                    if e.to_string().contains("SWITCH") {
+                        return Err(e);
+                    }
+                    log::warn!("try_broadcast_display_changed failed on OPTION_REFRESH: {e}");
+                }
             }
             // 视频服务刚创建尚未发过首帧且分辨率未变时，跳过 PeerInfo 带来的冗余首次重建，直接出首帧。
             if first_frame {

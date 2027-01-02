@@ -40,53 +40,67 @@ lazy_static::lazy_static! {
 }
 
 #[cfg(target_os = "android")]
-static ANDROID_HW_DECODE_DISABLED_H264: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+const ANDROID_HW_DISABLE_COOLDOWN_SECS: i64 = 300;
 #[cfg(target_os = "android")]
-static ANDROID_HW_DECODE_DISABLED_H265: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ANDROID_HW_DECODE_DISABLED_UNTIL_H264: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 #[cfg(target_os = "android")]
-static ANDROID_HW_ENCODE_DISABLED_H264: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ANDROID_HW_DECODE_DISABLED_UNTIL_H265: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 #[cfg(target_os = "android")]
-static ANDROID_HW_ENCODE_DISABLED_H265: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ANDROID_HW_ENCODE_DISABLED_UNTIL_H264: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+#[cfg(target_os = "android")]
+static ANDROID_HW_ENCODE_DISABLED_UNTIL_H265: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(target_os = "android")]
+fn android_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
 
 #[cfg(target_os = "android")]
 fn is_android_hw_decode_disabled(format: DataFormat) -> bool {
-    match format {
-        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_H264.load(std::sync::atomic::Ordering::Relaxed),
-        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_H265.load(std::sync::atomic::Ordering::Relaxed),
-        _ => true,
-    }
+    let until = match format {
+        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_UNTIL_H264.load(std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_UNTIL_H265.load(std::sync::atomic::Ordering::Relaxed),
+        _ => return true,
+    };
+    until > 0 && android_now_secs() < until
 }
 
 #[cfg(target_os = "android")]
 fn disable_android_hw_decode(format: DataFormat) {
+    let until = android_now_secs() + ANDROID_HW_DISABLE_COOLDOWN_SECS;
     match format {
-        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_H264.store(true, std::sync::atomic::Ordering::Relaxed),
-        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_H265.store(true, std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H264 => ANDROID_HW_DECODE_DISABLED_UNTIL_H264.store(until, std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_DECODE_DISABLED_UNTIL_H265.store(until, std::sync::atomic::Ordering::Relaxed),
         _ => {}
     }
 }
 
 #[cfg(target_os = "android")]
 fn is_android_hw_encode_disabled(format: DataFormat) -> bool {
-    match format {
-        DataFormat::H264 => ANDROID_HW_ENCODE_DISABLED_H264.load(std::sync::atomic::Ordering::Relaxed),
-        DataFormat::H265 => ANDROID_HW_ENCODE_DISABLED_H265.load(std::sync::atomic::Ordering::Relaxed),
-        _ => true,
-    }
+    let until = match format {
+        DataFormat::H264 => ANDROID_HW_ENCODE_DISABLED_UNTIL_H264.load(std::sync::atomic::Ordering::Relaxed),
+        DataFormat::H265 => ANDROID_HW_ENCODE_DISABLED_UNTIL_H265.load(std::sync::atomic::Ordering::Relaxed),
+        _ => return true,
+    };
+    until > 0 && android_now_secs() < until
 }
 
 #[cfg(target_os = "android")]
 fn disable_android_hw_encode_by_name(name: &str) -> bool {
     let lower = name.to_lowercase();
+    let until = android_now_secs() + ANDROID_HW_DISABLE_COOLDOWN_SECS;
     if lower.contains("h264") {
-        ANDROID_HW_ENCODE_DISABLED_H264.store(true, std::sync::atomic::Ordering::Relaxed);
+        ANDROID_HW_ENCODE_DISABLED_UNTIL_H264.store(until, std::sync::atomic::Ordering::Relaxed);
         true
     } else if lower.contains("h265") || lower.contains("hevc") {
-        ANDROID_HW_ENCODE_DISABLED_H265.store(true, std::sync::atomic::Ordering::Relaxed);
+        ANDROID_HW_ENCODE_DISABLED_UNTIL_H265.store(until, std::sync::atomic::Ordering::Relaxed);
         true
     } else {
         false
@@ -475,7 +489,9 @@ impl HwRamDecoder {
                     self.info = soft;
                     self.mediacodec_fail_count = 0;
                 } else {
-                    log::error!("create Android software decoder {} failed, stop retrying", soft.name);
+                    log::error!("create Android software decoder {} failed, will retry on next failure burst", soft.name);
+                    self.soft_fallback_attempted = false;
+                    self.mediacodec_fail_count = 0;
                 }
             }
         }

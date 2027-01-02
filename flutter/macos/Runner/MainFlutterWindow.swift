@@ -179,6 +179,7 @@ class MainFlutterWindow: NSWindow {
     private var cmPendingAutoMinimize = false
     private var cmAutoMinimizePolling = false
     private var cmReadyStableTicks = 0
+    private var cmAutoMinimizePollCount = 0
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
@@ -271,6 +272,7 @@ class MainFlutterWindow: NSWindow {
     private func scheduleCmAutoMinimizeCheck() {
         guard cmPendingAutoMinimize, !cmAutoMinimizePolling else { return }
         cmAutoMinimizePolling = true
+        cmAutoMinimizePollCount = 0
         pollCmAutoMinimize()
     }
 
@@ -281,6 +283,16 @@ class MainFlutterWindow: NSWindow {
                 self.cmAutoMinimizePolling = false
                 self.cmPendingAutoMinimize = false
                 self.cmReadyStableTicks = 0
+                self.cmAutoMinimizePollCount = 0
+                return
+            }
+            self.cmAutoMinimizePollCount += 1
+            // 最多轮询 30 次（15 秒），避免被全屏应用长期遮挡时无限空转
+            if self.cmAutoMinimizePollCount > 30 {
+                self.cmAutoMinimizePolling = false
+                self.cmPendingAutoMinimize = false
+                self.cmReadyStableTicks = 0
+                self.cmAutoMinimizePollCount = 0
                 return
             }
             if self.isCmReadyForThumbnail() {
@@ -291,6 +303,7 @@ class MainFlutterWindow: NSWindow {
                     self.cmAutoMinimizePolling = false
                     self.cmPendingAutoMinimize = false
                     self.cmReadyStableTicks = 0
+                    self.cmAutoMinimizePollCount = 0
                     self.displayIfNeeded()
                     self.performSuperMiniaturize()
                     return

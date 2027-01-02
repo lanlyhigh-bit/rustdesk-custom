@@ -414,6 +414,15 @@ impl Client {
         let mut start = Instant::now();
         let target = crate::net_target::pick_reachable(&rendezvous_server).await;
         let mut socket = connect_tcp(&*target, CONNECT_TIMEOUT).await;
+        if socket.is_err() && target != rendezvous_server {
+            // 粘性缓存命中的旧地址不可达（如 IPv6 前缀轮换或服务端重启）时立即失效并重探一次。
+            crate::net_target::invalidate(&rendezvous_server);
+            let fresh_target = crate::net_target::pick_reachable(&rendezvous_server).await;
+            if fresh_target != target {
+                start = Instant::now();
+                socket = connect_tcp(&*fresh_target, CONNECT_TIMEOUT).await;
+            }
+        }
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
@@ -427,6 +436,7 @@ impl Client {
                     rendezvous_server = server;
                     break;
                 }
+                crate::net_target::invalidate(&server);
             }
             crate::refresh_rendezvous_server();
         } else if !contained {
@@ -457,7 +467,6 @@ impl Client {
             log::warn!("key is not the rendezvous server public key, skip secure_tcp; set hbbs -k _ and use id_ed25519.pub as key");
         }
         let has_udp_probe = udp.1.is_some();
-        let udp_wait_start = Instant::now();
         if key_is_server_pk
             && !key.is_empty()
             && (!token.is_empty() || !switch_code.is_empty())
@@ -466,9 +475,11 @@ impl Client {
                 .await
                 .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
         }
+        // 在 secure_tcp 完成后开始计时，避免开启 -k _ 公钥握手耗时超过 120ms 时误判 UDP 探测失败。
+        let udp_wait_start = Instant::now();
         if let Some(udp) = udp.1.as_ref() {
-            // 给 UDP NAT 探测留足 80~120ms 总窗口（计入 secure_tcp 已耗时，收到端口后立即退出），
-            // 避免 0.5*RTT 在低延迟网络下只有几毫秒导致 UDP 打洞恒败，也避免额外叠加等待。
+            // 给 UDP NAT 探测留足 80~120ms 等待窗口（收到端口后立即退出），
+            // 避免 0.5*RTT 在低延迟网络下只有几毫秒导致 UDP 打洞恒败。
             let udp_wait = (rtt * 2).clamp(
                 std::time::Duration::from_millis(80),
                 std::time::Duration::from_millis(120),
@@ -490,7 +501,7 @@ impl Client {
         // Client::_start 已并行发起纯 TCP 竞速分支，UDP 探测失败时直接退出，不再重复发起第二条 TCP 打洞与中继。
         if has_udp_probe && udp_nat_port == 0 {
             if !crate::is_public(&rendezvous_server) {
-                mark_udp_nat_probe_unsupported();
+                mark_udp_nat_probe_unsupported(&rendezvous_server);
             }
             bail!("UDP NAT test failed, skip duplicate TCP punch");
         }
@@ -1024,9 +1035,13 @@ impl Client {
         for i in 1..=3 {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
             let target = crate::net_target::pick_reachable(rendezvous_server).await;
-            let mut socket = connect_tcp(&*target, CONNECT_TIMEOUT)
-                .await
-                .with_context(|| "Failed to connect to rendezvous server")?;
+            let mut socket = match connect_tcp(&*target, CONNECT_TIMEOUT).await {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::net_target::invalidate(rendezvous_server);
+                    return Err(e).with_context(|| "Failed to connect to rendezvous server");
+                }
+            };
 
             // [custom] 同上，详见 custom_key_is_server_pk。
             if custom_key_is_server_pk(key)
@@ -1085,14 +1100,15 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
-        let relay_target = ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4);
-        let relay_target = crate::net_target::pick_reachable(&relay_target).await;
-        let mut conn = connect_tcp(
-            relay_target,
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+        let relay_host = ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4);
+        let relay_target = crate::net_target::pick_reachable(&relay_host).await;
+        let mut conn = match connect_tcp(relay_target, CONNECT_TIMEOUT).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::net_target::invalidate(&relay_host);
+                return Err(e).with_context(|| "Failed to connect to relay server");
+            }
+        };
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -4393,7 +4409,13 @@ pub mod peer_online {
             crate::get_rendezvous_server(READ_TIMEOUT).await;
         let online_server = parse_online_server(&rendezvous_server)?;
         let target = crate::net_target::pick_reachable(&online_server).await;
-        connect_tcp(target, CONNECT_TIMEOUT).await
+        match connect_tcp(target, CONNECT_TIMEOUT).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                crate::net_target::invalidate(&online_server);
+                Err(e)
+            }
+        }
     }
 
     async fn query_online_states_(
@@ -4486,31 +4508,42 @@ pub mod peer_online {
     }
 }
 
-static UDP_NAT_PROBE_SKIP_UNTIL: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+fn udp_nat_probe_skip_map() -> &'static Mutex<HashMap<String, i64>> {
+    static SKIP_MAP: std::sync::OnceLock<Mutex<HashMap<String, i64>>> = std::sync::OnceLock::new();
+    SKIP_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn should_skip_udp_nat_probe(rendezvous_server: &str) -> bool {
     if crate::is_public(rendezvous_server) {
         return false;
     }
-    let until = UDP_NAT_PROBE_SKIP_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
-    if until <= 0 {
-        return false;
-    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    now < until
+    let mut map = udp_nat_probe_skip_map().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(rendezvous_server).copied() {
+        Some(until) if now < until => true,
+        Some(_) => {
+            map.remove(rendezvous_server);
+            false
+        }
+        None => false,
+    }
 }
 
-fn mark_udp_nat_probe_unsupported() {
+fn mark_udp_nat_probe_unsupported(rendezvous_server: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    // 开源 hbbs 的 21116 UDP 不响应 TestNatRequest，5 分钟内直接走单条 TCP 打洞避免无效 100ms 探测与重复连接。
-    UDP_NAT_PROBE_SKIP_UNTIL.store(now + 300, std::sync::atomic::Ordering::Relaxed);
+    // 按服务器维度缓存 5 分钟：开源 hbbs 的 21116 UDP 不响应 TestNatRequest 时跳过无效探测，
+    // 同时避免某一台自建服务器丢包影响到其他服务器。
+    let mut map = udp_nat_probe_skip_map().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 32 {
+        map.retain(|_, &mut until| now < until);
+    }
+    map.insert(rendezvous_server.to_owned(), now + 300);
 }
 
 async fn test_udp_uat(
